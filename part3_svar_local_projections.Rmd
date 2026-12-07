@@ -1,0 +1,629 @@
+---
+title: "Macroeconomic Uncertainty Shocks - Part 3: VAR Models and Local Projections"
+subtitle: "Applied Time Series Analysis & Financial Econometrics"
+author: "Group 12"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+  html_document:
+    toc: true
+    number_sections: true
+---
+
+\newpage
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 8.5,
+  fig.height = 4.6,
+  out.width = "88%"
+)
+
+show_interpretation <- TRUE
+
+pkgs <- c(
+  "vars", "VAR.etp", "lpirfs", "varexternal", "urca", "lmtest",
+  "dynlm", "sandwich", "strucchange", "stargazer", "car", "knitr"
+)
+to_install <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(to_install)) install.packages(to_install)
+
+suppressPackageStartupMessages({
+  library(vars)
+  library(VAR.etp)
+  library(lpirfs)
+  library(varexternal)
+  library(urca)
+  library(lmtest)
+  library(dynlm)
+  library(sandwich)
+  library(strucchange)
+  library(stargazer)
+  library(car)
+})
+
+# Restore base stats::lag after tidyverse/dplyr loading inside varexternal
+lag <- stats::lag
+source("TimeSeriesFunctions.R")
+
+plot_irf_band <- function(h, est, lo = NULL, hi = NULL, main = "", ylab = "",
+                          col = "#1f4e79", ylim = NULL) {
+  if (is.null(ylim)) {
+    vals <- c(est, lo, hi)
+    rng <- range(vals, na.rm = TRUE)
+    pad <- max(0.05 * diff(rng), 1e-4)
+    ylim <- c(rng[1] - pad, rng[2] + pad)
+  }
+  plot(h, est, type = "n", main = main, xlab = "Horizon (Months)",
+       ylab = ylab, ylim = ylim, bty = "l")
+  grid(col = "gray88", lty = "dotted")
+  abline(h = 0, col = "gray45", lty = 2, lwd = 1)
+  if (!is.null(lo) && !is.null(hi)) {
+    polygon(c(h, rev(h)), c(lo, rev(hi)),
+            col = adjustcolor(col, alpha.f = 0.18), border = NA)
+  }
+  lines(h, est, col = col, lwd = 2)
+}
+```
+
+# Reduced-Form VAR Specification and Pre-Identification Evidence (Part 3.1)
+
+We model the joint monthly dynamics of log industrial production ($IP_t = \ln(\text{INDPRO}_t)$), macroeconomic uncertainty (`UNC`), the unemployment rate (`UNRATE`), and the effective federal funds rate (`FEDFUNDS`) over `1960:07--2025:12` ($T = 786$ observations). Following the case specification, $IP_t$ enters in natural logs without the $1200$ scaling factor to preserve numerical conditioning in likelihood-ratio determinants and covariance inversions; estimated impulse responses for $IP_t$ are rescaled by $100$ to express percentage deviations from baseline.
+
+## Data Preparation and Lag Length Selection
+
+```{r var-lag-selection}
+raw_data <- read.csv("Data.csv")
+data.ts <- ts(raw_data[, -1], start = c(1960, 7), frequency = 12)
+
+IP       <- log(data.ts[, "indpro"])
+UNC      <- data.ts[, "unc"]
+UNRATE   <- data.ts[, "unrate"]
+FEDFUNDS <- data.ts[, "fedfunds"]
+FU       <- data.ts[, "fu"]
+
+Y_levels <- cbind(IP = IP, UNC = UNC, UNRATE = UNRATE, FEDFUNDS = FEDFUNDS)
+
+sel_ic <- VARselect(Y_levels, lag.max = 15, type = "const")
+ic_tab <- data.frame(
+  Lag = 1:15,
+  AIC = as.numeric(sel_ic$criteria["AIC(n)", ]),
+  HQ  = as.numeric(sel_ic$criteria["HQ(n)", ]),
+  BIC = as.numeric(sel_ic$criteria["SC(n)", ])
+)
+
+# Sequential LR tests on the last lag (comparing p vs p-1 on identical effective samples)
+lr_rows <- lapply(2:15, function(p) {
+  fit_p   <- VAR(Y_levels, p = p, type = "const")
+  Y_trim  <- window(Y_levels, start = c(1960, 8))
+  fit_pm1 <- VAR(Y_trim, p = p - 1, type = "const")
+  lr_stat <- 2 * (as.numeric(logLik(fit_p)) - as.numeric(logLik(fit_pm1)))
+  pval    <- pchisq(lr_stat, df = 16, lower.tail = FALSE)
+  c(LR = lr_stat, p_LR = pval)
+})
+lr_mat <- do.call(rbind, lr_rows)
+ic_tab$LR_stat <- c(NA, lr_mat[, "LR"])
+ic_tab$LR_pval <- c(NA, lr_mat[, "p_LR"])
+
+# Residual autocorrelation tests across candidate lag orders
+cand_p <- c(2, 3, 4, 5, 6, 12, 13, 14)
+diag_tab <- do.call(rbind, lapply(cand_p, function(p) {
+  fit <- VAR(Y_levels, p = p, type = "const")
+  pt12 <- serial.test(fit, lags.pt = 12, type = "PT.asymptotic")$serial$p.value
+  pt16 <- serial.test(fit, lags.pt = 16, type = "PT.asymptotic")$serial$p.value
+  bg4  <- serial.test(fit, lags.bg = 4, type = "BG")$serial$p.value
+  bg12 <- serial.test(fit, lags.bg = 12, type = "BG")$serial$p.value
+  data.frame(p = p, PT_12_p = pt12, PT_16_p = pt16, BG_4_p = bg4, BG_12_p = bg12)
+}))
+
+p_opt <- as.integer(sel_ic$selection["AIC(n)"])
+p_bic <- as.integer(sel_ic$selection["SC(n)"])
+
+knitr::kable(
+  ic_tab,
+  digits = c(0, 4, 4, 4, 2, 4),
+  col.names = c("Lag (p)", "AIC", "HQ", "BIC", "LR vs p-1", "LR p-value"),
+  caption = "Reduced-Form VAR Lag Selection Criteria and Sequential LR Tests"
+)
+```
+
+`r if (show_interpretation) paste0("Standard information criteria diverge sharply on the appropriate lag order (Table 1): Schwarz BIC and Hannan-Quinn favor a parsimonious $p = ", p_bic, "$, whereas Akaike (AIC) selects $p = ", p_opt, "$. Sequential likelihood-ratio tests resolve this tension empirically, showing that dynamics beyond three lags carry substantial explanatory power: adding the twelfth lag yields $LR = ", sprintf("%.2f", ic_tab$LR_stat[12]), "$ ($p = ", sprintf("%.4f", ic_tab$LR_pval[12]), "$), while lag 13 drops below the 5% significance threshold ($LR = ", sprintf("%.2f", ic_tab$LR_stat[13]), "$, $p = ", sprintf("%.4f", ic_tab$LR_pval[13]), "$).")`
+
+```{r var-serial-table}
+knitr::kable(
+  diag_tab,
+  row.names = FALSE,
+  digits = 4,
+  col.names = c("Lag (p)", "Portmanteau(12) p", "Portmanteau(16) p", "BG(4) p", "BG(12) p"),
+  caption = "Multivariate Residual Autocorrelation Tests Across Candidate Lag Orders"
+)
+```
+
+`r if (show_interpretation) paste0("Residual autocorrelation diagnostics decisively rule out shorter specifications (Table 2). Models with $p \\le 6$ suffer from severe serial correlation across both Portmanteau and Breusch-Godfrey tests ($p < 0.0001$), rendering lagged VAR coefficients inconsistent and distorting impulse-response dynamics. Moving to $p = 12$ clears the 12-lag Breusch-Godfrey test ($p = ", sprintf("%.4f", diag_tab$BG_12_p[diag_tab$p == 12]), "$); while lower-order BG(4) ($p = ", sprintf("%.4f", diag_tab$BG_4_p[diag_tab$p == 12]), "$) and asymptotic Portmanteau(16) ($p = ", sprintf("%.4f", diag_tab$PT_16_p[diag_tab$p == 12]), "$) still reject at $p = 12$ due to high test sensitivity over $T = 786$ monthly observations and extreme pandemic-era volatility, $p = 12$ eliminates annual-horizon serial correlation and aligns with standard practice in the monthly uncertainty-VAR literature (Bloom, 2009; Jurado, Ludvigson and Ng, 2015; Ludvigson, Ma and Ng, 2021).")`
+
+## Parameter Stability, Residual Correlations, and Granger Causality
+
+```{r var-cusum, fig.width=8.5, fig.height=5.4, out.width="88%", fig.cap="OLS-CUSUM Parameter Stability Tests for the Reduced-Form VAR(12)"}
+var_12 <- VAR(Y_levels, p = p_opt, type = "const")
+stab_12 <- stability(var_12, type = "OLS-CUSUM")
+cusum_p <- sapply(stab_12$stability, function(s) sctest(s)$p.value)
+
+par(mfrow = c(2, 2), mar = c(4.0, 4.0, 2.4, 1.0))
+eq_names <- c("IP", "UNC", "UNRATE", "FEDFUNDS")
+for (i in seq_along(eq_names)) {
+  nm <- eq_names[i]
+  plot(stab_12$stability[[nm]], main = paste0(nm, " (p = ", sprintf("%.3f", cusum_p[i]), ")"),
+       ylab = "Empirical Fluctuation Process", col = "#1f4e79")
+}
+par(mfrow = c(1, 1))
+```
+
+`r if (show_interpretation) paste0("Parameter stability holds across the full 1960--2025 sample: all four OLS-CUSUM fluctuation processes stay comfortably inside the 5% critical boundaries (Figure 1), with a minimum $p$-value of $", sprintf("%.3f", min(cusum_p)), "$ in the UNC equation.")`
+
+```{r var-res-corr}
+res_12 <- residuals(var_12)
+cmat_12 <- cor(res_12)
+
+# Pairwise correlation tests (H0: rho_ij = 0)
+pairs_idx <- combn(ncol(res_12), 2)
+corr_test_tab <- do.call(rbind, lapply(seq_len(ncol(pairs_idx)), function(k) {
+  i <- pairs_idx[1, k]
+  j <- pairs_idx[2, k]
+  ct <- cor.test(res_12[, i], res_12[, j])
+  data.frame(
+    Pair = paste(colnames(res_12)[i], "-", colnames(res_12)[j]),
+    Correlation = as.numeric(ct$estimate),
+    t_stat = as.numeric(ct$statistic),
+    p_value = as.numeric(ct$p.value)
+  )
+}))
+
+knitr::kable(
+  corr_test_tab,
+  digits = c(0, 4, 3, 4),
+  col.names = c("Residual Pair", "Correlation", "t-statistic", "p-value"),
+  caption = "Reduced-Form VAR(12) Residual Correlations and Zero-Correlation Tests"
+)
+```
+
+`r if (show_interpretation) paste0("Five of the six reduced-form innovation pairs exhibit statistically significant contemporaneous correlation (Table 3), notably IP and UNC ($r = ", sprintf("%.4f", corr_test_tab$Correlation[1]), "$, $p < 0.0001$), IP and UNRATE ($r = ", sprintf("%.4f", corr_test_tab$Correlation[2]), "$), and UNC and UNRATE ($r = ", sprintf("%.4f", corr_test_tab$Correlation[4]), "$). Because off-diagonal covariances are non-zero, reduced-form residuals represent mixtures of structural shocks, making isolated reduced-form shocks economically uninformative. At the same time, symmetry of the covariance matrix $\\hat{\\Sigma}_u$ leaves the within-month causal direction completely unidentified.")`
+
+```{r var-granger}
+# Standard Wald tests for pairwise and system-wide Granger causality in VAR(12)
+gc_unc_all <- causality(var_12, cause = "UNC")$Granger
+gc_ip_all  <- causality(var_12, cause = "IP")$Granger
+
+eq_ip_12  <- var_12$varresult$IP
+eq_unc_12 <- var_12$varresult$UNC
+
+# Exact Wald tests on the 12 lags of the candidate causal variable
+wald_pairwise <- function(eq, prefix) {
+  cf <- coef(eq)
+  V  <- vcov(eq)
+  idx <- grep(paste0("^", prefix, "\\.l"), names(cf))
+  b <- cf[idx]
+  V_sub <- V[idx, idx]
+  stat <- as.numeric(t(b) %*% solve(V_sub) %*% b)
+  pval <- pchisq(stat, df = length(b), lower.tail = FALSE)
+  list(stat = stat, df = length(b), pval = pval)
+}
+
+w_unc_to_ip <- wald_pairwise(eq_ip_12, "UNC")
+w_ip_to_unc <- wald_pairwise(eq_unc_12, "IP")
+
+gc_tab <- data.frame(
+  Hypothesis = c(
+    "UNC -> IP (pairwise, VAR(12))",
+    "IP -> UNC (pairwise, VAR(12))",
+    "UNC -> System (joint, VAR(12))",
+    "IP -> System (joint, VAR(12))"
+  ),
+  Stat = c(
+    w_unc_to_ip$stat, w_ip_to_unc$stat,
+    as.numeric(gc_unc_all$statistic), as.numeric(gc_ip_all$statistic)
+  ),
+  df = c(w_unc_to_ip$df, w_ip_to_unc$df, 36, 36),
+  p_value = c(
+    w_unc_to_ip$pval, w_ip_to_unc$pval,
+    gc_unc_all$p.value, gc_ip_all$p.value
+  )
+)
+
+knitr::kable(
+  gc_tab,
+  digits = c(0, 2, 0, 4),
+  col.names = c("Null Hypothesis Excluded", "Wald Statistic (Chi-sq)", "df", "p-value"),
+  caption = "Granger Causality Tests in Levels VAR(12)"
+)
+```
+
+`r if (show_interpretation) paste0("Bidirectional predictive feedback links UNC and IP across the 12-lag horizon (Table 4). Under Sims, Stock and Watson (1990), standard asymptotic $\\chi^2$ inference holds whenever the tested coefficients multiply stationary $I(0)$ mean-zero regressors. Because macroeconomic uncertainty UNC is $I(0)$, testing $H_0: \\text{UNC does not forecast IP}$ involves purely stationary lags and yields valid $\\chi^2(12)$ inference ($\\chi^2 = ", sprintf("%.2f", gc_tab$Stat[1]), "$, $p < 0.0001$). By contrast, log industrial production is $I(1)$ with drift and lacks cointegration with the system; testing all 12 lags of IP in $H_0: \\text{IP does not forecast UNC}$ implicitly restricts an $I(1)$ level, which can induce non-standard limit distributions even though the large Wald statistic ($\\chi^2 = ", sprintf("%.2f", gc_tab$Stat[2]), "$, $p = ", sprintf("%.4f", gc_tab$p_value[2]), "$) indicates strong empirical predictability. Crucially, neither residual correlations nor Granger causality can justify the Cholesky timing restrictions in Part 3.2: residual correlations are symmetric, while Granger causality captures lagged predictability across months rather than contemporaneous ordering within the month.")`
+
+# Identifying the SVAR via Cholesky Decomposition (Part 3.2)
+
+## Timing Restrictions, Partial Identification, and Degrees of Freedom
+
+Recursive Cholesky identification imposes a lower-triangular structure on the contemporaneous impact matrix $B_0^{-1}$, requiring $K(K-1)/2 = 6$ zero restrictions for **full identification** of all four structural shocks. Identifying **only the uncertainty shock**, however, is a **partial identification** problem requiring only $K - 1 = 3$ restrictions:
+
+- **Ordering `UNC` first (`UNC, IP, UNRATE, FEDFUNDS`):** Imposes $K - 1 = 3$ zero restrictions stating that `UNC` does not respond contemporaneously within the month to structural output, unemployment, or monetary policy shocks, while allowing real activity and policy rates to react immediately to uncertainty. This aligns with financial-news or wait-and-see channels (Bloom, 2009), yet remains questionable for the JLN macro uncertainty index, which aggregates forecast-error volatilities of real and nominal series that already reflect current-month economic surprises.
+- **Ordering `UNC` after `IP` (`IP, UNRATE, UNC, FEDFUNDS` or `UNC` last):** Imposes that `IP` and `UNRATE` respond with at least a one-month lag to uncertainty shocks (reflecting physical investment and hiring adjustment frictions), while `UNC` reacts immediately to real-activity news. This captures endogenous countercyclical uncertainty spikes, yet rules out any immediate confidence or financial-channel contraction in industrial production within the month.
+
+Because neither ordering is fully convincing at a monthly frequency, we evaluate both specifications and compare their dynamic profiles over $h = 0, \dots, 36$ months. Allowing `UNC` and `IP` to affect each other contemporaneously removes one restriction between them, leaving 5 restrictions in a 4-variable system; achieving full identification would then require **one additional restriction** elsewhere in the system (such as a long-run neutrality condition or a zero contemporaneous response of output to monetary policy shocks, `FEDFUNDS` ordered after `IP` with a sluggish price/output block).
+
+## Impulse Responses, Variance Decompositions, and Ordering Robustness
+
+```{r svar-cholesky-irfs, fig.width=8.5, fig.height=5.6, out.width="88%", fig.cap="Cholesky SVAR(12) Impulse Responses to a 1-SD Uncertainty Shock (UNC First, 95% Bootstrap CIs)"}
+set.seed(123)
+Y_ord1 <- Y_levels[, c("UNC", "IP", "UNRATE", "FEDFUNDS")]
+var_ord1 <- VAR(Y_ord1, p = p_opt, type = "const")
+irf_ord1_boot <- irf(
+  var_ord1, impulse = "UNC",
+  response = c("UNC", "IP", "UNRATE", "FEDFUNDS"),
+  n.ahead = 36, ortho = TRUE, boot = TRUE, runs = 300, ci = 0.95
+)
+
+# Scale factor: 1-SD contemporaneous impact on UNC
+scale_unc <- as.numeric(irf_ord1_boot$irf$UNC[1, "UNC"])
+h_seq <- 0:36
+
+# Alternative orderings for robustness
+Y_ord1_perm <- Y_levels[, c("UNC", "FEDFUNDS", "UNRATE", "IP")]
+var_ord1_perm <- VAR(Y_ord1_perm, p = p_opt, type = "const")
+irf_ord1_perm <- irf(var_ord1_perm, impulse = "UNC", response = "IP",
+                     n.ahead = 36, ortho = TRUE, boot = FALSE)
+
+Y_ord2 <- Y_levels[, c("IP", "UNRATE", "UNC", "FEDFUNDS")]
+var_ord2 <- VAR(Y_ord2, p = p_opt, type = "const")
+irf_ord2 <- irf(var_ord2, impulse = "UNC", response = c("UNC", "IP", "UNRATE", "FEDFUNDS"),
+                n.ahead = 36, ortho = TRUE, boot = FALSE)
+
+Y_ord3 <- Y_levels[, c("IP", "UNRATE", "FEDFUNDS", "UNC")]
+var_ord3 <- VAR(Y_ord3, p = p_opt, type = "const")
+irf_ord3 <- irf(var_ord3, impulse = "UNC", response = c("UNC", "IP", "UNRATE", "FEDFUNDS"),
+                n.ahead = 36, ortho = TRUE, boot = FALSE)
+
+max_perm_diff <- max(abs(irf_ord1_boot$irf$UNC[, "IP"] - irf_ord1_perm$irf$UNC[, "IP"]))
+
+par(mfrow = c(2, 2), mar = c(4.2, 4.0, 2.4, 1.0))
+plot_irf_band(h_seq, irf_ord1_boot$irf$UNC[, "UNC"],
+              irf_ord1_boot$Lower$UNC[, "UNC"], irf_ord1_boot$Upper$UNC[, "UNC"],
+              main = "Response of UNC", ylab = "Index units")
+plot_irf_band(h_seq, irf_ord1_boot$irf$UNC[, "IP"] * 100,
+              irf_ord1_boot$Lower$UNC[, "IP"] * 100, irf_ord1_boot$Upper$UNC[, "IP"] * 100,
+              main = "Response of IP (% Deviation)", ylab = "% Deviation")
+plot_irf_band(h_seq, irf_ord1_boot$irf$UNC[, "UNRATE"],
+              irf_ord1_boot$Lower$UNC[, "UNRATE"], irf_ord1_boot$Upper$UNC[, "UNRATE"],
+              main = "Response of UNRATE", ylab = "Percentage points")
+plot_irf_band(h_seq, irf_ord1_boot$irf$UNC[, "FEDFUNDS"],
+              irf_ord1_boot$Lower$UNC[, "FEDFUNDS"], irf_ord1_boot$Upper$UNC[, "FEDFUNDS"],
+              main = "Response of FEDFUNDS", ylab = "Percentage points")
+par(mfrow = c(1, 1))
+```
+
+`r if (show_interpretation) paste0("A one-standard-deviation uncertainty shock ($\\hat{\\sigma}_{unc} = ", sprintf("%.5f", scale_unc), "$) under the baseline UNC-first ordering triggers a protracted macroeconomic slowdown (Figure 2). Uncertainty spikes on impact and decays gradually over roughly 24 months. Industrial production registers a small positive blip at $h = 0$ ($", sprintf("%.3f", irf_ord1_boot$irf$UNC[1, "IP"] * 100), "\\%$) reflecting the reduced-form IP--UNC covariance, then contracts sharply from $h = 1$ ($", sprintf("%.3f", irf_ord1_boot$irf$UNC[2, "IP"] * 100), "\\%$) to a trough of $", sprintf("%.3f", min(irf_ord1_boot$irf$UNC[, "IP"]) * 100), "\\%$ around month $", which.min(irf_ord1_boot$irf$UNC[, "IP"]) - 1, "$ before recovering partially. Unemployment climbs persistently throughout the horizon, prompting the Federal Reserve to cut FEDFUNDS.")`
+
+```{r svar-robustness-fevd, fig.width=8.5, fig.height=4.4, out.width="88%", fig.cap="Cholesky Ordering Robustness for IP (% Deviation) and FEVD Shares"}
+# Rescale alternative orderings to the exact same 1-SD UNC impact as Ordering 1
+ip_ord1_pct <- as.numeric(irf_ord1_boot$irf$UNC[, "IP"]) * 100
+ip_ord2_pct <- as.numeric(irf_ord2$irf$UNC[, "IP"]) * (scale_unc / as.numeric(irf_ord2$irf$UNC[1, "UNC"])) * 100
+ip_ord3_pct <- as.numeric(irf_ord3$irf$UNC[, "IP"]) * (scale_unc / as.numeric(irf_ord3$irf$UNC[1, "UNC"])) * 100
+
+fv1 <- fevd(var_ord1, n.ahead = 37)
+hs_fevd <- c(0, 1, 6, 12, 24, 36)
+fevd_tab <- data.frame(
+  Horizon = hs_fevd,
+  UNC_IP  = fv1$IP[hs_fevd + 1, "UNC"] * 100,
+  IP_IP   = fv1$IP[hs_fevd + 1, "IP"] * 100,
+  UNR_IP  = fv1$IP[hs_fevd + 1, "UNRATE"] * 100,
+  FF_IP   = fv1$IP[hs_fevd + 1, "FEDFUNDS"] * 100
+)
+
+par(mfrow = c(1, 2), mar = c(4.2, 4.0, 2.5, 1.0))
+ylim_rob <- range(c(ip_ord1_pct, ip_ord2_pct, ip_ord3_pct))
+plot(h_seq, ip_ord1_pct, type = "l", col = "#1f4e79", lwd = 2.2, ylim = ylim_rob,
+     main = "IP Response Across Orderings", xlab = "Horizon (Months)", ylab = "% Deviation", bty = "l")
+grid(col = "gray88", lty = "dotted")
+abline(h = 0, col = "gray45", lty = 2)
+lines(h_seq, ip_ord2_pct, col = "#c0392b", lwd = 2, lty = 2)
+lines(h_seq, ip_ord3_pct, col = "#27ae60", lwd = 2, lty = 3)
+legend("bottomleft", legend = c("UNC First", "IP, UNRATE, UNC, FF", "UNC Last"),
+       col = c("#1f4e79", "#c0392b", "#27ae60"), lty = c(1, 2, 3), lwd = 2, bty = "n", cex = 0.85)
+
+barplot(t(as.matrix(fevd_tab[, -1])), names.arg = fevd_tab$Horizon,
+        col = c("#c0392b", "#1f4e79", "#7f8c8d", "#f39c12"),
+        main = "FEVD of IP (UNC First)", xlab = "Horizon (Months)", ylab = "Share (%)", border = NA)
+legend("topright", legend = c("UNC", "IP", "UNRATE", "FEDFUNDS"),
+       fill = c("#c0392b", "#1f4e79", "#7f8c8d", "#f39c12"), bty = "n", cex = 0.8)
+par(mfrow = c(1, 1))
+
+knitr::kable(
+  fevd_tab,
+  digits = 2,
+  col.names = c("Horizon (h)", "UNC (%)", "IP (%)", "UNRATE (%)", "FEDFUNDS (%)"),
+  caption = "Forecast Error Variance Decomposition of IP (Cholesky, UNC First)"
+)
+```
+
+`r if (show_interpretation) paste0("Varying the Cholesky ordering clarifies two core identification properties (Figure 3 and Table 5). First, by the block-recursiveness theorem of Christiano, Eichenbaum and Evans (1999), permuting variables ordered *after* UNC (such as UNC, FEDFUNDS, UNRATE, IP) leaves the uncertainty-shock IRF numerically invariant (maximum absolute difference $= ", sprintf("%.2e", max_perm_diff), "$). Moving a variable *across* UNC is what alters the profile: placing UNC after IP forces the $h = 0$ output impact to zero and moderates the trough to $", sprintf("%.3f", min(ip_ord2_pct)), "\\%$, while ordering UNC last yields $", sprintf("%.3f", min(ip_ord3_pct)), "\\%$. Second, forecast error variance decompositions show that uncertainty shocks account for just $", sprintf("%.2f", fevd_tab$UNC_IP[1]), "\\%$ of IP variance on impact ($h = 0$), climbing to $", sprintf("%.2f", fevd_tab$UNC_IP[4]), "\\%$ at $h = 12$ and $", sprintf("%.2f", fevd_tab$UNC_IP[6]), "\\%$ at $h = 36$, establishing uncertainty as a major medium-to-long-run driver of real fluctuations.")`
+
+# Identifying the SVAR with Financial Uncertainty as External Instrument (Part 3.3)
+
+## Instrument Construction: Raw FU vs. FU Innovation
+
+A valid external instrument $z_t$ for the structural macro uncertainty shock $\varepsilon_t^{unc}$ must satisfy **contemporaneous relevance** ($E[z_t \varepsilon_t^{unc}] \ne 0$) and **lead-lag exogeneity** ($E[z_t \varepsilon_{t-j}] = 0$ for all $j \ne 0$, meaning $z_t$ is orthogonal to past structural shocks and predictable macro states). Because financial uncertainty (`FU`) is a monthly forecast-error volatility index exhibiting high serial persistence, using raw `FU` violates lead-lag exogeneity and contaminates the reduced-form VAR innovations. Following the case procedure, we extract the unexpected financial uncertainty innovation $\hat{\nu}_t^{FU}$ as the OLS residual from regressing `FU` on $p = 12$ lags of `FU` and $p = 12$ lags of `(IP, UNC, UNRATE, FEDFUNDS)`, dropping the initial $p = 12$ missing observations inside the SVAR-IV estimator.
+
+## SVAR-IV Estimation and Comparison with Cholesky
+
+```{r svar-iv-est, fig.width=8.5, fig.height=4.8, out.width="88%", fig.cap="SVAR-IV Impulse Response of IP (% Deviation) with MSW Weak-IV Robust Bands vs. Cholesky"}
+fu_reg <- dynlm(
+  FU ~ L(FU, 1:p_opt) + L(IP, 1:p_opt) + L(UNC, 1:p_opt) +
+    L(UNRATE, 1:p_opt) + L(FEDFUNDS, 1:p_opt)
+)
+fu_innov <- c(rep(NA, p_opt), as.numeric(residuals(fu_reg)))
+
+svariv_innov <- SVARIV(
+  ydata = as.matrix(Y_ord1),
+  z = fu_innov,
+  p = p_opt,
+  confidence = c(0.68, 0.95),
+  NWlags = 0,
+  norm = 1,
+  scale = scale_unc,
+  horizons = 36,
+  ci_type = c("msw"),
+  print_wald = FALSE,
+  instrument_name = "FU_innov"
+)
+
+svariv_raw <- SVARIV(
+  ydata = as.matrix(Y_ord1),
+  z = as.numeric(FU),
+  p = p_opt,
+  confidence = c(0.68, 0.95),
+  NWlags = 0,
+  norm = 1,
+  scale = scale_unc,
+  horizons = 36,
+  ci_type = c("msw"),
+  print_wald = FALSE,
+  instrument_name = "FU_raw"
+)
+
+# Extract IP IRFs and MSW 95% bands from SVARIV output
+df_iv <- svariv_innov$irfs
+iv_pt <- subset(df_iv, variable == "IP" & type == "point" & confi_level == "0.95" & confi_type == "plugin")
+iv_lo <- subset(df_iv, variable == "IP" & type == "lower" & confi_level == "0.95" & confi_type == "msw")
+iv_hi <- subset(df_iv, variable == "IP" & type == "upper" & confi_level == "0.95" & confi_type == "msw")
+
+wald_innov <- subset(svariv_innov$waldstat, type == "Waldstat" & level == "0.95" & L2 == "msw")$value[1]
+wald_raw   <- subset(svariv_raw$waldstat, type == "Waldstat" & level == "0.95" & L2 == "msw")$value[1]
+
+iv_pt_pct <- iv_pt$value * 100
+iv_lo_pct <- iv_lo$value * 100
+iv_hi_pct <- iv_hi$value * 100
+
+ylim_iv <- range(c(iv_lo_pct, iv_hi_pct, ip_ord1_pct), na.rm = TRUE)
+plot_irf_band(h_seq, iv_pt_pct, iv_lo_pct, iv_hi_pct,
+              main = paste0("SVAR-IV (FU Innovation, Wald = ", sprintf("%.2f", wald_innov), ") vs. Cholesky"),
+              ylab = "IP (% Deviation)", col = "#8e44ad", ylim = ylim_iv)
+lines(h_seq, ip_ord1_pct, col = "#1f4e79", lwd = 2, lty = 2)
+legend("bottomleft",
+       legend = c("SVAR-IV Point (FU Innov)", "95% MSW Robust Band", "Cholesky (UNC First)"),
+       col = c("#8e44ad", adjustcolor("#8e44ad", 0.25), "#1f4e79"),
+       lty = c(1, 1, 2), lwd = c(2, 8, 2), bty = "n", cex = 0.85)
+```
+
+`r if (show_interpretation) paste0("Scaled to the exact same $", sprintf("%.5f", scale_unc), "$ impact on UNC as Part 3.2, the SVAR-IV point estimate in Figure 4 reaches virtually the same peak contraction in industrial production as Cholesky, with a slower initial decline and slightly greater persistence at long horizons: IP falls to a trough of $", sprintf("%.3f", min(iv_pt_pct)), "\\%$ at $h = ", which.min(iv_pt_pct) - 1, "$ months (versus $", sprintf("%.3f", min(ip_ord1_pct)), "\\%$ at $h = ", which.min(ip_ord1_pct) - 1, "$ under Cholesky) and remains at $", sprintf("%.3f", iv_pt_pct[37]), "\\%$ at $h = 36$ (versus $", sprintf("%.3f", ip_ord1_pct[37]), "\\%$ under Cholesky). The first-stage Wald statistic for FU_innov is $", sprintf("%.2f", wald_innov), "$ (above the conventional rule-of-thumb threshold of 10, yet close enough that Montiel Olea, Stock and Watson weak-IV robust bands widen considerably at long horizons).")`
+
+`r if (show_interpretation) paste("Evaluating validity separately: **relevance** holds empirically ($\\text{Wald} = ", sprintf("%.2f", wald_innov), "$), reflecting strong co-movement between financial and macroeconomic uncertainty surprises. **Exclusion**, however, requires $\\hat{\\nu}_t^{FU}$ to be uncorrelated with all other structural shocks within the month. This assumption is vulnerable because **monetary policy surprises**, **financial/credit risk-premium shocks**, and **aggregate demand shocks** can move equity and bond forecast-error volatility (FU) contemporaneously without operating exclusively through broad macro uncertainty (UNC). Indeed, Ludvigson, Ma and Ng (2021) treat FU as a separate endogenous variable in a set-identified system rather than an exclusion-restricted instrument. Consequently, SVAR-IV removes the arbitrary Cholesky timing assumption between UNC and IP, yet replaces it with an equally demanding exclusion restriction on financial volatility.", sep = "")`
+
+# Local Projections: Cholesky and Instrumental Variables (Part 3.4)
+
+## LP Specification, Contemporaneous Controls, and HAC Inference
+
+We estimate direct multi-step Local Projections (Jorda, 2005) for $h = 0, \dots, 36$ in (log) levels with $p = 12$ lags of all four endogenous variables to maintain dynamic comparability with the VAR(12). Because the $h$-step-ahead projection error $u_{t+h}^{(h)}$ is a moving average of structural shocks between $t$ and $t+h$, residuals are serially correlated up to order $h$ by construction; all LP confidence intervals therefore employ **Newey-West HAC standard errors**.
+
+The choice of contemporaneous controls depends directly on the identification scheme:
+
+- **Cholesky LP (`UNC` first):** Because `UNC` is ordered first and assumed contemporaneously exogenous to the remaining shocks, **no contemporaneous endogenous variables** enter the projection of $IP_{t+h}$ on $UNC_t$ beyond the $p = 12$ lags of `(UNC, IP, UNRATE, FEDFUNDS)`.
+- **Cholesky LP (`UNC` after `IP`):** Placing `IP` and `UNRATE` before `UNC` requires including contemporaneous $IP_t$ and $UNRATE_t$ as controls in the LP regression for $UNC_t$ (yielding a zero impact response of `IP` at $h = 0$ by construction).
+- **LP-IV (`FU_innov` as instrument):** Under external-instrument identification, $IP_{t+h}$ is projected on $UNC_t$ instrumented by $FU\_innov_t$ via two-stage least squares, controlling for $p = 12$ lags of all four VAR variables. Following the case specification, the first $p = 12$ rows containing `NA` values in `FU_innov` are dropped identically across all LP-IV inputs.
+
+```{r lp-estimation, fig.width=8.5, fig.height=5.0, out.width="88%", fig.cap="Local Projections vs. VAR Impulse Responses of IP (% Deviation)"}
+df_endog <- as.data.frame(Y_ord1)
+
+# 1. Cholesky-type LP (UNC first)
+lp_chol <- lp_lin(
+  endog_data = df_endog,
+  lags_endog_lin = p_opt,
+  trend = 0,
+  shock_type = 0,
+  confint = 1.96,
+  use_nw = TRUE,
+  hor = 36
+)
+sc_lp_chol <- scale_unc / lp_chol$irf_lin_mean[1, 1, 1]
+lp_chol_pt <- lp_chol$irf_lin_mean[2, , 1] * sc_lp_chol * 100
+lp_chol_lo <- lp_chol$irf_lin_low[2, , 1] * sc_lp_chol * 100
+lp_chol_hi <- lp_chol$irf_lin_up[2, , 1] * sc_lp_chol * 100
+
+# 2. LP-IV with FU_innov vs raw FU (dropping first p_opt rows from all inputs)
+idx_valid <- (p_opt + 1):nrow(df_endog)
+df_endog_iv <- df_endog[idx_valid, ]
+shock_iv    <- data.frame(UNC = df_endog_iv$UNC)
+instr_innov <- data.frame(FU_innov = fu_innov[idx_valid])
+instr_raw   <- data.frame(FU = as.numeric(FU)[idx_valid])
+
+lp_iv_innov <- lp_lin_iv(
+  endog_data = df_endog_iv,
+  shock = shock_iv,
+  use_twosls = TRUE,
+  instrum = instr_innov,
+  lags_endog_lin = p_opt,
+  trend = 0,
+  confint = 1.96,
+  use_nw = TRUE,
+  hor = 37
+)
+sc_lp_iv <- scale_unc / lp_iv_innov$irf_lin_mean[1, 1]
+lp_iv_pt <- lp_iv_innov$irf_lin_mean[2, ] * sc_lp_iv * 100
+lp_iv_lo <- lp_iv_innov$irf_lin_low[2, ] * sc_lp_iv * 100
+lp_iv_hi <- lp_iv_innov$irf_lin_up[2, ] * sc_lp_iv * 100
+
+lp_iv_raw <- lp_lin_iv(
+  endog_data = df_endog_iv,
+  shock = shock_iv,
+  use_twosls = TRUE,
+  instrum = instr_raw,
+  lags_endog_lin = p_opt,
+  trend = 0,
+  confint = 1.96,
+  use_nw = TRUE,
+  hor = 37
+)
+sc_lp_raw <- scale_unc / lp_iv_raw$irf_lin_mean[1, 1]
+lp_raw_pt <- lp_iv_raw$irf_lin_mean[2, ] * sc_lp_raw * 100
+
+par(mfrow = c(1, 2), mar = c(4.2, 4.0, 2.5, 1.0))
+ylim_lp1 <- range(c(lp_chol_lo, lp_chol_hi, ip_ord1_pct))
+plot_irf_band(h_seq, lp_chol_pt, lp_chol_lo, lp_chol_hi,
+              main = "Cholesky: LP vs. VAR (UNC First)", ylab = "IP (% Deviation)",
+              col = "#16a085", ylim = ylim_lp1)
+lines(h_seq, ip_ord1_pct, col = "#1f4e79", lwd = 2, lty = 2)
+legend("bottomleft", legend = c("LP Cholesky (95% NW)", "VAR Cholesky"),
+       col = c("#16a085", "#1f4e79"), lty = c(1, 2), lwd = 2, bty = "n", cex = 0.85)
+
+ylim_lp2 <- range(c(lp_iv_pt, iv_pt_pct, lp_raw_pt))
+plot(h_seq, lp_iv_pt, type = "l", col = "#8e44ad", lwd = 2.2, ylim = ylim_lp2,
+     main = "IV: LP-IV (Innov vs. Raw) & SVAR-IV", xlab = "Horizon (Months)",
+     ylab = "IP (% Deviation)", bty = "l")
+grid(col = "gray88", lty = "dotted")
+abline(h = 0, col = "gray45", lty = 2)
+lines(h_seq, iv_pt_pct, col = "#2c3e50", lwd = 2, lty = 2)
+lines(h_seq, lp_raw_pt, col = "#c0392b", lwd = 1.8, lty = 3)
+legend("bottomleft", legend = c("LP-IV (FU Innov)", "SVAR-IV (FU Innov)", "LP-IV (Raw FU)"),
+       col = c("#8e44ad", "#2c3e50", "#c0392b"), lty = c(1, 2, 3), lwd = 2, bty = "n", cex = 0.82)
+par(mfrow = c(1, 1))
+```
+
+`r if (show_interpretation) paste0("Direct Local Projections under Cholesky identification closely replicate the VAR(12) trajectory across all 36 months ($", sprintf("%.3f", lp_chol_pt[13]), "\\%$ vs. $", sprintf("%.3f", ip_ord1_pct[13]), "\\%$ at $h = 12$; $", sprintf("%.3f", lp_chol_pt[37]), "\\%$ vs. $", sprintf("%.3f", ip_ord1_pct[37]), "\\%$ at $h = 36$; Figure 5, left panel), confirming that the reduced-form VAR approximates conditional expectations cleanly. Under external-instrument identification (Figure 5, right panel), both LP-IV and SVAR-IV using FU_innov deliver deeper medium-run contractions than Cholesky, with LP-IV reaching $", sprintf("%.3f", min(lp_iv_pt)), "\\%$ at $h = ", which.min(lp_iv_pt) - 1, "$ before reverting faster toward baseline at $h = 36$ ($", sprintf("%.3f", lp_iv_pt[37]), "\\%$) because direct projections avoid iterating near-unit-root VAR dynamics.")`
+
+`r if (show_interpretation) paste0("Comparing the two LP-IV instruments highlights why residualizing FU is essential: raw FU produces extreme, poorly behaved long-horizon swings (plunging to $", sprintf("%.2f", min(lp_raw_pt)), "\\%$ at $h = ", which.min(lp_raw_pt) - 1, "$ and rebounding to $", sprintf("%.2f", lp_raw_pt[37]), "\\%$ at $h = 36$), whereas FU_innov remains smooth and economically plausible. Because LPs regress $IP_{t+h}$ directly on $\\widehat{UNC}_t$ without filtering out the full dynamic persistence of the instrument beyond $p$ lags, a persistent instrument like raw FU correlates with omitted persistent macro states in $IP_{t+h}$ and destabilizes two-stage least squares at long horizons.")`
+
+# VARs and Local Projections in First Differences (Part 3.5)
+
+## Cointegration Basis and Theoretical Comparison
+
+From Part 2, `IP` and `FEDFUNDS` are $I(1)$ while `UNC` and `UNRATE` are $I(0)$, and both Engle-Granger static residual tests and Pesaran-Shin-Smith bounds tests failed to reject **no cointegration** between `IP` and `FEDFUNDS` (and `UNRATE`). In the absence of cointegration, first-differencing exclusively the non-stationary series (`dIP = diff(IP)`, `dFEDFUNDS = diff(FEDFUNDS)`) while retaining stationary `UNC` and `UNRATE` in levels is econometrically justified: it eliminates stochastic trends without omitting valid error-correction terms.
+
+This transformation carries distinct implications for VARs versus Local Projections:
+
+- **Advantages and VAR vs. LP trade-off:** Differencing guarantees $I(0)$ stationarity, eliminates unit-root finite-sample bias, and yields standard asymptotics for all coefficients and long-horizon IRFs. In a **VAR**, imposing exact unit roots improves efficiency when no cointegration exists, yet introduces severe misspecification if a true cointegrating vector is omitted. In **Local Projections**, direct horizon-by-horizon estimation remains consistent at fixed horizons even in levels (Montiel Olea & Plagborg-Møller, 2021), so differencing primarily reduces long-horizon estimation variance rather than resolving iterated-dynamics bias.
+- **Levels vs. Cumulated First Differences:** The level response of $IP_{t+h}$ equals the cumulative sum $\sum_{j=0}^h \text{IRF}_{\Delta IP}(j)$. At long horizons, however, levels and differenced estimates diverge because a levels VAR/LP estimates a largest root slightly below unity in finite samples (allowing gradual mean reversion), whereas a first-difference specification imposes an exact unit root so any transitory growth shock leaves a **permanent level shift**.
+
+## First-Difference VAR, First-Difference LP, and Cumulative-Difference LP
+
+```{r diff-models, fig.width=8.5, fig.height=4.8, out.width="88%", fig.cap="Levels vs. Cumulated First-Difference VAR/LP and Direct Cumulative-Difference LP"}
+dIP       <- diff(IP)
+dFEDFUNDS <- diff(FEDFUNDS)
+UNC_d     <- window(UNC, start = c(1960, 8))
+UNRATE_d  <- window(UNRATE, start = c(1960, 8))
+
+Y_diff <- cbind(UNC = UNC_d, dIP = dIP, UNRATE = UNRATE_d, dFEDFUNDS = dFEDFUNDS)
+var_diff <- VAR(Y_diff, p = p_opt, type = "const")
+irf_diff <- irf(var_diff, impulse = "UNC", response = c("UNC", "dIP"),
+                n.ahead = 36, ortho = TRUE, boot = FALSE)
+sc_vdiff <- scale_unc / as.numeric(irf_diff$irf$UNC[1, "UNC"])
+var_diff_cum <- cumsum(as.numeric(irf_diff$irf$UNC[, "dIP"])) * sc_vdiff * 100
+
+lp_diff <- lp_lin(
+  endog_data = as.data.frame(Y_diff),
+  lags_endog_lin = p_opt,
+  trend = 0,
+  shock_type = 0,
+  confint = 1.96,
+  use_nw = TRUE,
+  hor = 36
+)
+sc_lpdiff <- scale_unc / lp_diff$irf_lin_mean[1, 1, 1]
+lp_diff_cum <- cumsum(lp_diff$irf_lin_mean[2, , 1]) * sc_lpdiff * 100
+
+# Direct cumulative-difference LP: outcome = IP_{t+h} - IP_{t-1} on UNC_t + 12 lags of Y_diff
+# Build aligned design matrix starting at t = 1961:08 (after 12 lags of Y_diff)
+T_d <- nrow(Y_diff)
+X_lags <- do.call(cbind, lapply(1:p_opt, function(k) {
+  m <- rbind(matrix(NA, nrow = k, ncol = 4), as.matrix(Y_diff)[1:(T_d - k), , drop = FALSE])
+  colnames(m) <- paste0(colnames(Y_diff), "_L", k)
+  m
+}))
+IP_d <- as.numeric(window(IP, start = c(1960, 8)))
+IP_lag1 <- c(NA, as.numeric(IP)[1:(length(IP) - 2)]) # IP_{t-1} aligned to 1960:08..2025:12
+
+cum_lp_pt <- numeric(37)
+cum_lp_se <- numeric(37)
+for (h in 0:36) {
+  # Outcome: IP_{t+h} - IP_{t-1}
+  IP_lead <- c(IP_d[(1 + h):T_d], rep(NA, h))
+  y_cum <- IP_lead - IP_lag1
+  df_h <- data.frame(y = y_cum, UNC = as.numeric(UNC_d), X_lags)
+  df_h <- df_h[complete.cases(df_h), ]
+  fit_h <- lm(y ~ ., data = df_h)
+  nw_vcov <- NeweyWest(fit_h, lag = max(1, h + 1), prewhite = FALSE)
+  cum_lp_pt[h + 1] <- coef(fit_h)["UNC"] * scale_unc * 100
+  cum_lp_se[h + 1] <- sqrt(nw_vcov["UNC", "UNC"]) * scale_unc * 100
+}
+
+ylim_d <- range(c(ip_ord1_pct, var_diff_cum, lp_diff_cum, cum_lp_pt))
+plot(h_seq, ip_ord1_pct, type = "l", col = "#7f8c8d", lwd = 2, lty = 2, ylim = ylim_d,
+     main = "IP Response: Levels vs. First-Difference & Cumulative-Difference Specs",
+     xlab = "Horizon (Months)", ylab = "IP (% Deviation)", bty = "l")
+grid(col = "gray88", lty = "dotted")
+abline(h = 0, col = "gray45", lty = 2)
+lines(h_seq, var_diff_cum, col = "#1f4e79", lwd = 2.2)
+lines(h_seq, lp_diff_cum, col = "#16a085", lwd = 2.2, lty = 4)
+lines(h_seq, cum_lp_pt, col = "#c0392b", lwd = 2.0, lty = 3)
+legend("bottomleft",
+       legend = c("VAR Levels", "VAR Diff (Cumulated)", "LP Diff (Cumulated)", "LP Cumul-Diff (Direct)"),
+       col = c("#7f8c8d", "#1f4e79", "#16a085", "#c0392b"),
+       lty = c(2, 1, 4, 3), lwd = 2, bty = "n", cex = 0.85)
+```
+
+```{r diff-summary-table}
+hs_comp <- c(0, 1, 3, 6, 12, 24, 36)
+comp_all <- data.frame(
+  Horizon = hs_comp,
+  VAR_Lvl = ip_ord1_pct[hs_comp + 1],
+  SVAR_IV = iv_pt_pct[hs_comp + 1],
+  LP_Chol = lp_chol_pt[hs_comp + 1],
+  LP_IV   = lp_iv_pt[hs_comp + 1],
+  VAR_Diff_Cum = var_diff_cum[hs_comp + 1],
+  LP_Diff_Cum  = lp_diff_cum[hs_comp + 1],
+  LP_Cum_Dir   = cum_lp_pt[hs_comp + 1]
+)
+
+knitr::kable(
+  comp_all,
+  digits = 3,
+  col.names = c("h", "VAR Lvl", "SVAR-IV", "LP Chol", "LP-IV", "VAR Diff", "LP Diff", "LP Cum-Diff"),
+  caption = "Cross-Model Comparison of IP Impulse Responses (% Deviation, 1-SD UNC Scale)"
+)
+```
+
+`r if (show_interpretation) paste0("Comparing levels and differenced specifications reveals a sharp horizon split (Figure 6 and Table 6). Over the first six months ($h \\le 6$), all estimators trace nearly identical contractions. Beyond $h = 12$, the levels VAR gradually mean-reverts toward zero ($", sprintf("%.3f", ip_ord1_pct[37]), "\\%$ at $h = 36$), whereas cumulated first-difference VAR ($", sprintf("%.3f", var_diff_cum[37]), "\\%$) and cumulated first-difference LP ($", sprintf("%.3f", lp_diff_cum[37]), "\\%$) lock in a permanent level shift because the unit root in $IP_t$ is strictly imposed. Finally, the direct cumulative-difference LP ($IP_{t+h} - IP_{t-1}$) tracks the cumulated first-difference LP closely ($", sprintf("%.3f", cum_lp_pt[13]), "\\%$ vs. $", sprintf("%.3f", lp_diff_cum[13]), "\\%$ at $h = 12$; $", sprintf("%.3f", cum_lp_pt[37]), "\\%$ vs. $", sprintf("%.3f", lp_diff_cum[37]), "\\%$ at $h = 36$), with minor long-horizon gaps driven purely by sample-endpoint truncation as $h$ grows, while delivering direct Newey-West standard errors for the cumulative level response.")`
+
+# References {-}
+
+- **Bloom, N.** (2009). The impact of uncertainty shocks. *Econometrica*, 77(3), 623--685.
+- **Christiano, L. J., Eichenbaum, M., & Evans, C. L.** (1999). Monetary policy shocks: What have we learned and to what end? *Handbook of Macroeconomics*, 1, 65--148.
+- **Jorda, O.** (2005). Estimation and inference of impulse responses by local projections. *American Economic Review*, 95(1), 161--182.
+- **Jurado, K., Ludvigson, S. C., & Ng, S.** (2015). Measuring uncertainty. *American Economic Review*, 105(3), 1177--1216.
+- **Ludvigson, S. C., Ma, S., & Ng, S.** (2021). Uncertainty and business cycles: Exogenous impulse or endogenous response? *American Economic Journal: Macroeconomics*, 13(4), 369--410.
+- **Montiel Olea, J. L., & Plagborg-Møller, M.** (2021). Local projection inference is simpler and more robust than you think. *Econometrica*, 89(4), 1789--1823.
+- **Montiel Olea, J. L., Stock, J. H., & Watson, M. W.** (2021). Inference in structural vector autoregressions identified with an external instrument. *Journal of Econometrics*, 225(1), 74--87.
+- **Sims, C. A., Stock, J. H., & Watson, M. W.** (1990). Inference in linear time series models with some unit roots. *Econometrica*, 58(1), 113--144.

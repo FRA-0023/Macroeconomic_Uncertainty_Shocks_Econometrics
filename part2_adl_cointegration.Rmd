@@ -1,0 +1,1105 @@
+---
+title: "Macroeconomic Uncertainty Shocks - Part 2: ADL Modeling & Cointegration Analysis"
+subtitle: "Applied Time Series Analysis & Financial Econometrics"
+author: "Group 12"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+  html_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 8.5,
+  fig.height = 4.5,
+  out.width = "86%"
+)
+
+show_interpretation <- TRUE
+
+pkgs <- c("stargazer", "forecast", "urca", "lmtest", "dynlm", "sandwich", "strucchange")
+to_install <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(to_install)) install.packages(to_install)
+
+suppressPackageStartupMessages({
+  library(stargazer)
+  library(forecast)
+  library(urca)
+  library(lmtest)
+  library(dynlm)
+  library(sandwich)
+  library(strucchange)
+})
+
+# Force base stats lag so ts objects never get stripped inside dynlm formulas
+lag <- stats::lag
+source("TimeSeriesFunctions.R")
+
+plot_ts_clean <- function(x, main = "", ylab = "", hlines = NULL, col = "#1f4e79") {
+  plot(x, main = main, ylab = ylab, xlab = "Time", col = col, lwd = 1.15, bty = "l")
+  grid(col = "gray88", lty = "dotted")
+  if (!is.null(hlines)) abline(h = hlines, col = "firebrick", lty = 2, lwd = 1)
+}
+
+plot_acf_clean <- function(x, main = "", lag.max = 24) {
+  acf(as.numeric(x), lag.max = lag.max, main = main, col = "#1f4e79", lwd = 1.6, bty = "l")
+}
+
+# Extract deterministic t-stats alongside tau statistics to justify trend vs drift selection
+extract_adf <- function(x, type = c("trend", "drift", "none"), selectlags = "AIC", lags = 12) {
+  type <- match.arg(type)
+  fit <- ur.df(x, type = type, selectlags = selectlags, lags = lags)
+  tau_name <- switch(type, trend = "tau3", drift = "tau2", none = "tau1")
+  stat <- as.numeric(fit@teststat[1, tau_name])
+  cv5  <- as.numeric(fit@cval[tau_name, "5pct"])
+  cv1  <- as.numeric(fit@cval[tau_name, "1pct"])
+  k_used <- length(grep("z\\.diff\\.lag", rownames(fit@testreg$coefficients)))
+  det_t <- NA_real_
+  cf <- fit@testreg$coefficients
+  if (type == "trend" && "tt" %in% rownames(cf)) det_t <- as.numeric(cf["tt", "t value"])
+  if (type == "drift" && "(Intercept)" %in% rownames(cf)) det_t <- as.numeric(cf["(Intercept)", "t value"])
+  list(stat = stat, cv5 = cv5, cv1 = cv1, lags = k_used, det_t = det_t, obj = fit)
+}
+
+# Standard ADF cutoffs over-reject on estimated OLS residuals; MacKinnon (2010) response-surface
+# polynomials in 1/T_eff adjust critical values for K cointegrating variables and deterministic spec
+mackinnon_cv <- function(K, level = c("1%", "5%", "10%"), T_eff, det = c("c", "ct")) {
+  level <- match.arg(level)
+  det   <- match.arg(det)
+  tbl <- list(
+    "c" = list(
+      "2" = list("1%"  = c(-3.89644, -10.9519, -22.527,  0.000),
+                 "5%"  = c(-3.33613,  -6.1101,  -6.823,  0.000),
+                 "10%" = c(-3.04445,  -4.2412,  -2.720,  0.000)),
+      "3" = list("1%"  = c(-4.29374, -14.4354, -33.195, 47.433),
+                 "5%"  = c(-3.74066,  -8.5631, -10.852, 27.982),
+                 "10%" = c(-3.45218,  -6.2143,  -3.718,  0.000))
+    ),
+    "ct" = list(
+      "2" = list("1%"  = c(-4.32659, -15.5310, -34.030,  0.000),
+                 "5%"  = c(-3.78090,  -9.4209, -15.062,  0.000),
+                 "10%" = c(-3.49590,  -7.2030,  -4.010,  0.000))
+    )
+  )
+  p <- tbl[[det]][[as.character(K)]][[level]]
+  p[1] + p[2] / T_eff + p[3] / (T_eff^2) + p[4] / (T_eff^3)
+}
+
+# Testing alpha = 0 in an ECM induces nonstandard asymptotics because the equilibrium error
+# vanishes under the null; Ericsson-MacKinnon (2002) Table 3 (constant) and Table 4 (constant + trend)
+# provide asymptotic theta_inf values suited to the two-step static-residual route
+em_cv <- function(K, level = c("1%", "5%", "10%"), T_adj = Inf, det = c("c", "ct")) {
+  level <- match.arg(level)
+  det   <- match.arg(det)
+  tbl <- list(
+    "c" = list(
+      "2" = list("1%"  = c(-3.7948, -7.87, -3.6, -28),
+                 "5%"  = c(-3.2145, -3.21, -2.0,  17),
+                 "10%" = c(-2.9083, -1.55,  1.9, -25)),
+      "3" = list("1%"  = c(-4.0947, -8.59, -2.0, -65),
+                 "5%"  = c(-3.5057, -3.27,  1.1, -34),
+                 "10%" = c(-3.1924, -1.23,  2.1, -39))
+    ),
+    "ct" = list(
+      "2" = list("1%"  = c(-4.2598, -10.29, -14.6, 0),
+                 "5%"  = c(-3.6892,  -4.88,  -8.4, 0),
+                 "10%" = c(-3.3849,  -2.66,  -5.1, 0))
+    )
+  )
+  p <- tbl[[det]][[as.character(K)]][[level]]
+  if (is.infinite(T_adj)) return(p[1])
+  p[1] + p[2] / T_adj + p[3] / (T_adj^2) + p[4] / (T_adj^3)
+}
+
+# Check monthly (1), quarterly/seasonal (4), and full annual (12) serial correlation jointly
+bg_row <- function(fit, orders = c(1, 4, 12)) {
+  vals <- lapply(orders, function(h) {
+    tst <- bgtest(fit, order = h)
+    c(stat = as.numeric(tst$statistic), p = as.numeric(tst$p.value))
+  })
+  names(vals) <- paste0("BG", orders)
+  vals
+}
+```
+
+# Data Preparation and Integration Order Analysis (Part 2.1a)
+
+We work with the full monthly macroeconomic dataset (`1960:07--2025:12`, $T = 786$ observations). Following Part 1, log industrial production $IP_t = 1200 \ln(\text{INDPRO}_t)$ is $I(1)$ with drift, while annualized monthly industrial production growth $g_t = \Delta IP_t = IP_t - IP_{t-1}$ is $I(0)$ (`1960:08--2025:12`, $T_g = 785$). Before specifying dynamic regressions explaining $g_t$ and $IP_t$, we establish the order of integration of macro uncertainty (`unc`), the unemployment rate (`unrate`), and the federal funds rate (`fedfunds`).
+
+```{r data-prep, fig.width=8.5, fig.height=5.2, out.width="88%", fig.cap="Macroeconomic Time Series in Levels and First Differences (1960:07--2025:12)"}
+raw_data <- read.csv("Data.csv")
+data.ts <- ts(raw_data[, -1], start = c(1960, 7), frequency = 12)
+
+# Scale log levels by 1200 so monthly first differences represent annualized growth (pp)
+IP       <- 1200 * log(data.ts[, "indpro"])
+g        <- diff(IP)
+
+unc_full      <- data.ts[, "unc"]
+unrate_full   <- data.ts[, "unrate"]
+fedfunds_full <- data.ts[, "fedfunds"]
+
+# Match g_t's 1960:08 start date so dynlm never shifts estimation windows silently
+unc      <- window(unc_full, start = c(1960, 8))
+unrate   <- window(unrate_full, start = c(1960, 8))
+fedfunds <- window(fedfunds_full, start = c(1960, 8))
+
+dunc    <- diff(unc_full)
+dunrate <- diff(unrate_full)
+dfed    <- diff(fedfunds_full)
+
+# Isolate the 2020:03--2020:06 lockdown shock to prevent high-leverage outliers from distorting lags;
+# 1e-6 tolerance handles floating-point representation of monthly ts fractions
+make_impulse <- function(ref_ts, year, month) {
+  out <- ts(0, start = start(ref_ts), end = end(ref_ts), frequency = frequency(ref_ts))
+  target_t <- year + (month - 1) / 12
+  out[abs(time(out) - target_t) < 1e-6] <- 1
+  out
+}
+
+d2020_03 <- make_impulse(g, 2020, 3)
+d2020_04 <- make_impulse(g, 2020, 4)
+d2020_05 <- make_impulse(g, 2020, 5)
+d2020_06 <- make_impulse(g, 2020, 6)
+
+par(mfrow = c(3, 2), mar = c(3.2, 3.8, 2.2, 1.0))
+plot_ts_clean(unc_full, main = "Macro Uncertainty (unc)", ylab = "Index")
+plot_ts_clean(dunc, main = expression(paste("Change: ", Delta, unc[t])), ylab = "Diff", hlines = 0)
+plot_ts_clean(unrate_full, main = "Unemployment Rate (unrate)", ylab = "%")
+plot_ts_clean(dunrate, main = expression(paste("Change: ", Delta, unrate[t])), ylab = "pp", hlines = 0)
+plot_ts_clean(fedfunds_full, main = "Federal Funds Rate (fedfunds)", ylab = "%")
+plot_ts_clean(dfed, main = expression(paste("Change: ", Delta, fedfunds[t])), ylab = "pp", hlines = 0)
+par(mfrow = c(1, 1))
+```
+
+Visual inspection shows clear structural distinctions across the three series. Macro uncertainty fluctuates around a strictly positive mean (`r round(mean(unc_full), 3)`) with sharp countercyclical spikes during recessions, characteristic of a persistent stationary process. Unemployment exhibits deep cyclical swings plus an extreme spike to `r round(max(unrate_full), 1)`% in April 2020, while the federal funds rate traces a prolonged upward climb through 1981 followed by a multi-decade secular decline to the zero lower bound and subsequent 2022--2023 tightening.
+
+```{r unit-root-tests-adf}
+adf_unc_tr_aic    <- extract_adf(unc_full, "trend", "AIC", 12)
+adf_unc_dr_aic    <- extract_adf(unc_full, "drift", "AIC", 12)
+adf_unc_dr_bic    <- extract_adf(unc_full, "drift", "BIC", 12)
+
+adf_ur_tr_aic     <- extract_adf(unrate_full, "trend", "AIC", 12)
+adf_ur_dr_aic     <- extract_adf(unrate_full, "drift", "AIC", 12)
+adf_ur_dr_bic     <- extract_adf(unrate_full, "drift", "BIC", 12)
+# April 2020's 14.8% spike pulls full-sample ADF toward artificial mean reversion;
+# pre-COVID subsample checks underlying cyclical persistence without pandemic shock
+adf_ur_precovid   <- extract_adf(window(unrate_full, end = c(2019, 12)), "drift", "AIC", 12)
+
+adf_ff_tr_aic     <- extract_adf(fedfunds_full, "trend", "AIC", 12)
+adf_ff_dr_aic     <- extract_adf(fedfunds_full, "drift", "AIC", 12)
+adf_ff_no_aic     <- extract_adf(fedfunds_full, "none",  "AIC", 12)
+adf_dff_dr_aic    <- extract_adf(dfed,          "drift", "AIC", 12)
+adf_dur_dr_aic    <- extract_adf(dunrate,       "drift", "AIC", 12)
+
+ur_table <- data.frame(
+  Series = c(
+    "unc (Level, trend)", "unc (Level, drift)", "unc (Level, drift BIC)",
+    "unrate (Level, trend)", "unrate (Level, drift)", "unrate (Pre-COVID, drift)",
+    "unrate (Diff, drift)",
+    "fedfunds (Level, trend)", "fedfunds (Level, drift)", "fedfunds (Level, none)",
+    "fedfunds (Diff, drift)"
+  ),
+  Lags = c(
+    adf_unc_tr_aic$lags, adf_unc_dr_aic$lags, adf_unc_dr_bic$lags,
+    adf_ur_tr_aic$lags,  adf_ur_dr_aic$lags,  adf_ur_precovid$lags,
+    adf_dur_dr_aic$lags,
+    adf_ff_tr_aic$lags,  adf_ff_dr_aic$lags,  adf_ff_no_aic$lags,
+    adf_dff_dr_aic$lags
+  ),
+  ADF_Stat = c(
+    adf_unc_tr_aic$stat, adf_unc_dr_aic$stat, adf_unc_dr_bic$stat,
+    adf_ur_tr_aic$stat,  adf_ur_dr_aic$stat,  adf_ur_precovid$stat,
+    adf_dur_dr_aic$stat,
+    adf_ff_tr_aic$stat,  adf_ff_dr_aic$stat,  adf_ff_no_aic$stat,
+    adf_dff_dr_aic$stat
+  ),
+  CV_5pct = c(
+    adf_unc_tr_aic$cv5, adf_unc_dr_aic$cv5, adf_unc_dr_bic$cv5,
+    adf_ur_tr_aic$cv5,  adf_ur_dr_aic$cv5,  adf_ur_precovid$cv5,
+    adf_dur_dr_aic$cv5,
+    adf_ff_tr_aic$cv5,  adf_ff_dr_aic$cv5,  adf_ff_no_aic$cv5,
+    adf_dff_dr_aic$cv5
+  ),
+  Conclusion = c(
+    "Reject H0", "Reject H0", "Reject H0",
+    "Borderline (t_trend = -0.25)", "Reject H0", "Reject at 5% (borderline)",
+    "Reject H0",
+    "Fail to reject", "Fail to reject", "Fail to reject",
+    "Reject H0"
+  )
+)
+
+knitr::kable(
+  ur_table,
+  digits = 3,
+  col.names = c("Series & Deterministic Spec", "Lags", "ADF Stat", "5% CV", "Decision"),
+  caption = "Augmented Dickey-Fuller Unit Root Tests (Full Sample 1960:07--2025:12)"
+)
+```
+
+The unit root test results in Table 1 establish the integration orders of the regressors:
+
+- **Macro Uncertainty (`unc`):** The deterministic trend term in the ADF trend regression is statistically negligible ($t_{\text{trend}} = `r round(adf_unc_tr_aic$det_t, 2)`$), selecting the drift specification. Under both AIC ($\tau_2 = `r round(adf_unc_dr_aic$stat, 3)` < `r adf_unc_dr_aic$cv5`$) and BIC ($\tau_2 = `r round(adf_unc_dr_bic$stat, 3)`$), the unit-root null is decisively rejected at the 5% significance level. Consequently, `unc` enters subsequent dynamic models in levels as an $I(0)$ stationary series.
+- **Unemployment Rate (`unrate`):** The deterministic trend is statistically negligible ($t_{\text{trend}} = `r round(adf_ur_tr_aic$det_t, 2)`$). On the full sample, the drift specification rejects the unit-root null ($\tau_2 = `r round(adf_ur_dr_aic$stat, 3)` < `r adf_ur_dr_aic$cv5`$). Over the pre-COVID subsample (1960:07--2019:12), the ADF test yields a borderline statistic ($\tau_2 = `r round(adf_ur_precovid$stat, 3)`$), reflecting prolonged cyclical persistence. It enters the stationary model in levels as an $I(0)$ variable.
+- **Federal Funds Rate (`fedfunds`):** All level specifications fail to reject the unit-root null ($\tau_2 = `r round(adf_ff_dr_aic$stat, 3)`$ with drift, $\tau_1 = `r round(adf_ff_no_aic$stat, 3)`$ without drift), whereas the first-differenced series strongly rejects non-stationarity ($\tau_2 = `r round(adf_dff_dr_aic$stat, 3)`$). Extended regime episodes such as the 2009--2015 Zero Lower Bound reinforce linear unit-root persistence under standard ADF tests. Therefore, `fedfunds` is classified as $I(1)$ without drift and enters the stationary ADL in first differences (`dfed`).
+
+Because parametric ADF tests can exhibit low power in finite samples against persistent alternatives with roots close to unity (a limitation especially relevant for cyclical series like the unemployment rate), we complement the baseline ADF analysis with two diagnostic checks in Table 2: the non-parametric Phillips-Perron (1988) unit-root test and the KPSS (Kwiatkowski et al., 1992) test. The KPSS test specifies level stationarity as the null hypothesis ($H_0$) and a unit root as the alternative ($H_1$), reversing the testing direction of the Dickey-Fuller setup. Evaluating both frameworks provides independent verification of the integration orders and flags borderline persistence that directly motivates the bounds testing approach in Section 2.3.
+
+```{r unit-root-tests-rob}
+# Pair unit-root null (PP) with stationarity null (KPSS) to expose borderline
+# near-unit-root behavior that motivates PSS bounds testing over rigid I(0)/I(1) pretests
+pp_unc <- ur.pp(unc_full, type = "Z-tau", model = "constant", lags = "short")
+pp_ur  <- ur.pp(unrate_full, type = "Z-tau", model = "constant", lags = "short")
+pp_ff  <- ur.pp(fedfunds_full, type = "Z-tau", model = "constant", lags = "short")
+
+kpss_unc <- ur.kpss(unc_full, type = "mu", lags = "short")
+kpss_ur  <- ur.kpss(unrate_full, type = "mu", lags = "short")
+kpss_ff  <- ur.kpss(fedfunds_full, type = "mu", lags = "short")
+
+rob_table <- data.frame(
+  Series = c("unc", "unrate", "fedfunds"),
+  PP_Ztau = c(
+    as.numeric(pp_unc@teststat),
+    as.numeric(pp_ur@teststat),
+    as.numeric(pp_ff@teststat)
+  ),
+  PP_CV5 = c(
+    as.numeric(pp_unc@cval[2]),
+    as.numeric(pp_ur@cval[2]),
+    as.numeric(pp_ff@cval[2])
+  ),
+  KPSS_mu = c(
+    as.numeric(kpss_unc@teststat),
+    as.numeric(kpss_ur@teststat),
+    as.numeric(kpss_ff@teststat)
+  ),
+  KPSS_CV5 = rep(0.463, 3)
+)
+
+knitr::kable(
+  rob_table,
+  digits = 3,
+  col.names = c("Series", "PP Z-tau", "PP 5% CV", "KPSS mu", "KPSS 5% CV"),
+  caption = paste(
+    "Phillips-Perron (H0: Unit Root) and KPSS",
+    "(H0: Level Stationarity) Robustness Checks"
+  )
+)
+```
+
+The non-parametric Phillips-Perron test corroborates the ADF decisions ($Z_\tau = `r round(as.numeric(pp_unc@teststat), 3)`$ for uncertainty and $Z_\tau = `r round(as.numeric(pp_ur@teststat), 3)`$ for unemployment, both rejecting the unit-root null at 5%). The federal funds rate again fails to reject ($Z_\tau = `r round(as.numeric(pp_ff@teststat), 3)`$). Under the KPSS stationarity null, `fedfunds` exhibits a decisive rejection ($\mu = `r round(as.numeric(kpss_ff@teststat), 3)` > 0.463$), confirming stochastic trending behavior. The marginal KPSS rejection for `unc` ($\mu = `r round(as.numeric(kpss_unc@teststat), 3)`$) captures cyclical clustering and recession spikes within a mean-reverting stationary process.
+
+This dual testing confirms our classification for the short-run model: industrial production growth $g_t$, uncertainty, and unemployment enter the stationary ADL specification in levels, whereas the policy rate enters in first differences. The borderline persistence of the unemployment rate under the KPSS null highlights the fragility of relying on a single pretest classification, establishing the empirical rationale for the Pesaran, Shin, and Smith (2001) bounds testing framework implemented in Section 2.3.
+
+# Stationary ADL Model: Specification, Diagnostics & Dynamic Effects (Part 2.1b--c)
+
+## Contemporaneous Innovations and Predeterminedness
+
+Including contemporaneous regressors at lag zero requires predeterminedness, meaning innovations in uncertainty, unemployment, and the policy rate must be uncorrelated with the within-month innovation of industrial production growth. To evaluate this assumption empirically, we regress $g_t$ and each stationary regressor on six lags of all four variables and inspect the contemporaneous correlations among the resulting reduced-form residuals.
+
+```{r adl-predeterminedness}
+t0_fixed <- c(1961, 6)
+
+# Condition on six lags of all stationary variables to isolate reduced-form monthly innovations
+L_all <- "L(g, 1:6) + L(unc, 1:6) + L(unrate, 1:6) + L(dfed, 1:6)"
+e_g   <- resid(dynlm(as.formula(paste("g ~", L_all)), start = t0_fixed))
+innov_cors <- sapply(c("unc", "unrate", "dfed"), function(v) {
+  e_x <- resid(dynlm(as.formula(paste(v, "~", L_all)), start = t0_fixed))
+  cor(e_g, e_x)
+})
+
+innov_tab <- data.frame(
+  Regressor = c("Macro Uncertainty (unc)", "Unemployment Rate (unrate)", "Policy Rate Change (dfed)"),
+  Correlation = unname(innov_cors)
+)
+knitr::kable(
+  innov_tab,
+  digits = 3,
+  col.names = c("Regressor", "Corr(e_g, e_x)"),
+  caption = "Contemporaneous Correlations of Reduced-Form Innovations (6-Lag Conditioning)"
+)
+```
+
+The empirical innovation correlations are `r round(innov_cors["unc"], 3)` for uncertainty, `r round(innov_cors["unrate"], 3)` for unemployment, and `r round(innov_cors["dfed"], 3)` for the federal funds rate change. The strong negative correlation between output and unemployment innovations reflects within-month Okun's law comovement and shared real-activity shocks, while monetary policy and uncertainty also display non-zero contemporaneous feedback. Consequently, strict predeterminedness is violated, and the single-equation ADL estimates should be interpreted as conditional reduced-form associations rather than structural causal effects.
+
+## Initial Lag Selection and COVID-19 Outlier Distortion
+
+To model the dynamic response of industrial production growth $g_t$, we select the autoregressive order $p$ and the distributed lag orders $(q_1, q_2, q_3)$ for uncertainty, unemployment, and the policy rate change using the Akaike Information Criterion (AIC) and Bayesian Information Criterion (BIC). Model comparisons are evaluated over a common estimation window (June 1961 -- December 2025, $n = 775$) to guarantee that information criteria reflect model fit rather than changing sample boundaries.
+
+```{r adl-selection}
+sel_raw <- selectADL(
+  y = g,
+  X = list(unc = unc, unrate = unrate, dfed = dfed),
+  kmax = c(4, 4, 4, 4),
+  top_q = 0.008,
+  verbose = TRUE
+)
+
+# Anchor initial kmax = 4 specifications to 1961:06 so AIC/BIC comparisons share N = 775
+t0_fixed <- c(1961, 6)
+
+adl_nodum <- dynlm(
+  g ~ L(g, 1:4) + unc + L(unc, 1:2) + unrate + L(unrate, 1:4) + dfed + L(dfed, 1:2),
+  start = t0_fixed
+)
+adl_bic_nodum <- dynlm(
+  g ~ unc + L(unc, 1) + unrate + L(unrate, 1:4) + dfed + L(dfed, 1:2),
+  start = t0_fixed
+)
+# Dropping lag-0 regressors reveals the raw pandemic residual previously absorbed by contemporaneous unrate
+adl_nolag0 <- dynlm(
+  g ~ L(g, 1:4) + L(unc, 1:2) + L(unrate, 1:4) + L(dfed, 1:2),
+  start = t0_fixed
+)
+
+adl_4242_cov <- dynlm(
+  g ~ L(g, 1:4) + unc + L(unc, 1:2) + unrate + L(unrate, 1:4) + dfed + L(dfed, 1:2) +
+    d2020_03 + d2020_04 + d2020_05 + d2020_06,
+  start = t0_fixed
+)
+adl_0020_cov <- dynlm(
+  g ~ unc + unrate + L(unrate, 1:2) + dfed +
+    d2020_03 + d2020_04 + d2020_05 + d2020_06,
+  start = t0_fixed
+)
+
+bg_nodum     <- bg_row(adl_nodum, c(1, 4, 12))
+bg_bic_nodum <- bg_row(adl_bic_nodum, c(1, 4, 12))
+bg_cov4      <- bg_row(adl_4242_cov, c(1, 4, 12))
+bg_bic_cov   <- bg_row(adl_0020_cov, c(1, 4, 12))
+
+res_cov_with0 <- window(residuals(adl_nodum), start = c(2020, 3), end = c(2020, 6))
+res_cov_no0   <- window(residuals(adl_nolag0), start = c(2020, 3), end = c(2020, 6))
+```
+
+Evaluating lag orders up to a maximum of 4 on the unadjusted sample ($N = 775$), AIC selects `(4, 2, 4, 2)` ($AIC = `r sprintf("%.2f", AIC(adl_nodum))`$), whereas BIC favors the static-AR specification `(0, 1, 4, 2)` ($BIC = `r sprintf("%.2f", BIC(adl_bic_nodum))`$). Two crucial features stand out immediately: first, AIC and BIC disagree sharply because BIC applies a steeper penalty ($\ln(775) = 6.65$ versus $2$ per parameter) and drops all autoregressive lags ($p = 0$), which leaves severe fourth-order residual autocorrelation under the Breusch-Godfrey test ($H_0$: no error serial correlation up to lag $m$; `BG(4) p =` `r sprintf("%.4f", bg_bic_nodum$BG4["p"])`). Second, in the AIC winner `(4, 2, 4, 2)`, **two** selected lag orders hit the upper grid boundary of 4 (`p = 4` for $g_t$ and `q_2 = 4` for `unrate`), requiring grid extension strictly along those two dimensions.
+
+Before finalizing lag extension, we examine how the 2020 COVID-19 lockdown months interact with contemporaneous regressors and diagnostics. In April 2020, annualized industrial production growth collapsed by $-169.7$ percentage points while `unrate` jumped by $+10.4$ percentage points in the exact same month. In `ADL(4, 2, 4, 2)` without dummies, the April 2020 residual appears deceptively small (`r sprintf("%.2f", res_cov_with0[2])` pp, alongside `r sprintf("%.2f", res_cov_with0[1])` pp in March, `r sprintf("%.2f", res_cov_with0[3])` pp in May, and `r sprintf("%.2f", res_cov_with0[4])` pp in June) because `unrate` enters at **lag 0** with a large negative slope and absorbs almost the entire contraction. Dropping the lag-0 regressors immediately exposes an extreme April 2020 residual of **`r sprintf("%.2f", res_cov_no0[2])` percentage points**. Allowing lag-0 `unrate` to absorb the pandemic shutdown would be econometrically valid only if `unrate` were predetermined, an assumption decisively rejected in Table 3 ($r = `r round(innov_cors["unrate"], 3)`$).
+
+We therefore include four monthly **impulse dummies** for `2020:03` through `2020:06` (one indicator per extreme lockdown/reopening month; note that each impulse dummy removes its own month's residual while the extreme observations still enter subsequent months' equations through the distributed lags). Comparing `ADL(4, 2, 4, 2)` with and without these four impulse dummies confirms substantial distortion when the pandemic is left unmodeled: adding the dummies shifts the contemporaneous `unrate` slope from `r sprintf("%.2f", coef(adl_nodum)["unrate"])` to `r sprintf("%.2f", coef(adl_4242_cov)["unrate"])`, shifts the `unc` slope from `r sprintf("%.2f", coef(adl_nodum)["unc"])` to `r sprintf("%.2f", coef(adl_4242_cov)["unc"])`, and unmasks fourth-order serial correlation (`BG(4) p` drops from `r sprintf("%.4f", bg_nodum$BG4["p"])` to `r sprintf("%.4f", bg_cov4$BG4["p"])` once lockdown variance inflation is removed).
+
+## Joint Boundary Extension and Breusch-Godfrey Model Selection
+
+```{r adl-covid-refinement}
+# Both g_t (p=4) and unrate (q2=4) hit the initial kmax=4 ceiling; evaluate extended grid
+# kmax = c(8, 4, 12, 4) on a common balanced sample starting 1961:08 (N = 773)
+t0_ext <- c(1961, 8)
+idx_ext <- 13:length(g)
+y_ext   <- as.numeric(g)[idx_ext]
+n_ext   <- length(y_ext)
+
+mk_lag_mat <- function(x, maxk, k0 = 0) {
+  xv <- as.numeric(x)
+  sapply(k0:maxk, function(k) xv[idx_ext - k])
+}
+Lg_m  <- mk_lag_mat(g, 8, 1)
+Lu_m  <- mk_lag_mat(unc, 4, 0)
+Lr_m  <- mk_lag_mat(unrate, 12, 0)
+Lf_m  <- mk_lag_mat(dfed, 4, 0)
+Dm_m  <- cbind(as.numeric(d2020_03)[idx_ext], as.numeric(d2020_04)[idx_ext],
+               as.numeric(d2020_05)[idx_ext], as.numeric(d2020_06)[idx_ext])
+
+ext_grid <- expand.grid(p = 0:8, q1 = 0:4, q2 = 0:12, q3 = 0:4)
+ic_raw_ext <- matrix(NA_real_, nrow(ext_grid), 2)
+ic_cov_ext <- matrix(NA_real_, nrow(ext_grid), 2)
+
+for (i in seq_len(nrow(ext_grid))) {
+  p_i <- ext_grid$p[i]; q1_i <- ext_grid$q1[i]; q2_i <- ext_grid$q2[i]; q3_i <- ext_grid$q3[i]
+  X_base <- cbind(1, if (p_i > 0) Lg_m[, 1:p_i, drop = FALSE],
+                  Lu_m[, 1:(q1_i + 1), drop = FALSE],
+                  Lr_m[, 1:(q2_i + 1), drop = FALSE],
+                  Lf_m[, 1:(q3_i + 1), drop = FALSE])
+  rss0 <- sum(lm.fit(X_base, y_ext)$residuals^2); k0 <- ncol(X_base) + 1L
+  ic_raw_ext[i, 1] <- n_ext * (log(2 * pi) + 1 + log(rss0 / n_ext)) + 2 * k0
+  ic_raw_ext[i, 2] <- n_ext * (log(2 * pi) + 1 + log(rss0 / n_ext)) + log(n_ext) * k0
+
+  X_cov <- cbind(X_base, Dm_m)
+  rss1 <- sum(lm.fit(X_cov, y_ext)$residuals^2); k1 <- ncol(X_cov) + 1L
+  ic_cov_ext[i, 1] <- n_ext * (log(2 * pi) + 1 + log(rss1 / n_ext)) + 2 * k1
+  ic_cov_ext[i, 2] <- n_ext * (log(2 * pi) + 1 + log(rss1 / n_ext)) + log(n_ext) * k1
+}
+
+best_aic_raw <- ext_grid[which.min(ic_raw_ext[, 1]), ]
+best_bic_raw <- ext_grid[which.min(ic_raw_ext[, 2]), ]
+best_aic_cov <- ext_grid[which.min(ic_cov_ext[, 1]), ]
+best_bic_cov <- ext_grid[which.min(ic_cov_ext[, 2]), ]
+
+cand_specs <- list(
+  "BIC Pick (No Dummies): ADL(0,2,4,1)" = dynlm(
+    g ~ unc + L(unc, 1:2) + unrate + L(unrate, 1:4) + dfed + L(dfed, 1), start = t0_ext),
+  "BIC Pick (+COVID): ADL(0,0,2,0)+COVID" = dynlm(
+    g ~ unc + unrate + L(unrate, 1:2) + dfed + d2020_03 + d2020_04 + d2020_05 + d2020_06, start = t0_ext),
+  "Initial AIC (+COVID): ADL(4,2,4,2)+COVID" = dynlm(
+    g ~ L(g, 1:4) + unc + L(unc, 1:2) + unrate + L(unrate, 1:4) + dfed + L(dfed, 1:2) +
+      d2020_03 + d2020_04 + d2020_05 + d2020_06, start = t0_ext),
+  "Extended BG-Clean (+COVID): ADL(4,2,10,2)+COVID" = dynlm(
+    g ~ L(g, 1:4) + unc + L(unc, 1:2) + unrate + L(unrate, 1:10) + dfed + L(dfed, 1:2) +
+      d2020_03 + d2020_04 + d2020_05 + d2020_06, start = t0_ext),
+  "Extended AIC Cap (+COVID): ADL(4,2,12,2)+COVID" = dynlm(
+    g ~ L(g, 1:4) + unc + L(unc, 1:2) + unrate + L(unrate, 1:12) + dfed + L(dfed, 1:2) +
+      d2020_03 + d2020_04 + d2020_05 + d2020_06, start = t0_ext),
+  "Overfit AR Check (+COVID): ADL(5,2,10,2)+COVID" = dynlm(
+    g ~ L(g, 1:5) + unc + L(unc, 1:2) + unrate + L(unrate, 1:10) + dfed + L(dfed, 1:2) +
+      d2020_03 + d2020_04 + d2020_05 + d2020_06, start = t0_ext)
+)
+
+qu_tab <- do.call(rbind, lapply(names(cand_specs), function(nm) {
+  m <- cand_specs[[nm]]
+  bgs <- bg_row(m, c(1, 4, 12))
+  data.frame(
+    Model = nm,
+    N = nobs(m),
+    AIC = AIC(m),
+    BIC = BIC(m),
+    BG1_p = unname(bgs$BG1["p"]),
+    BG4_p = unname(bgs$BG4["p"]),
+    BG12_p = unname(bgs$BG12["p"]),
+    row.names = NULL
+  )
+}))
+qu10_row <- qu_tab[grepl("ADL\\(4,2,10,2\\)", qu_tab$Model), ]
+qu12_row <- qu_tab[grepl("ADL\\(4,2,12,2\\)", qu_tab$Model), ]
+
+adl_stat_pref <- dynlm(
+  g ~ L(g, 1:4) + unc + L(unc, 1:2) + unrate + L(unrate, 1:10) + dfed + L(dfed, 1:2) +
+    d2020_03 + d2020_04 + d2020_05 + d2020_06,
+  start = t0_fixed
+)
+bg_pref <- bg_row(adl_stat_pref, c(1, 4, 12))
+
+knitr::kable(
+  qu_tab,
+  digits = 4,
+  col.names = c("Candidate Specification", "N", "AIC", "BIC", "BG(1) p", "BG(4) p", "BG(12) p"),
+  caption = "Extended Grid Candidates and Breusch-Godfrey Diagnostics on Fixed Sample (1961:08--2025:12, N = 773)"
+)
+```
+
+Extending **both** boundary-hitting lag orders simultaneously (`p` up to 8 for $g_t$ and `q_2` up to 12 for `unrate`, keeping `q_1` and `q_3` at 4) on the common `1961:08--2025:12` sample ($N = 773$) yields clear selection diagnostics in Table 4:
+
+- **Autoregressive lag $p$ stays strictly interior at 4:** Across both the unadjusted and COVID-adjusted extended grids, AIC selects `p =` `r best_aic_cov$p` (`(4, 2, 12, 2)`), confirming that `p = 4` is a genuine interior optimum (`ADL(5, 2, 10, 2)+COVID` worsens both AIC and BIC).
+- **AIC and BIC continue to disagree, and BIC fails Breusch-Godfrey:** After extending, BIC selects `(`r paste(best_bic_raw, collapse=", ")`)` without dummies and `(`r paste(best_bic_cov, collapse=", ")`)+COVID` with dummies. Both BIC specifications omit lagged dependent terms and suffer severe residual autocorrelation (`BG(4) p =` `r sprintf("%.4f", qu_tab$BG4_p[1])` and `r sprintf("%.4f", qu_tab$BG4_p[2])`). In dynamic ADL specifications containing lagged $g_{t-1}$, autocorrelated errors correlate with $g_{t-1}$ (since $g_{t-1}$ embeds $\varepsilon_{t-1}$), which renders **OLS parameter estimates inconsistent**. Passing Breusch-Godfrey is therefore mandatory for consistency.
+- **Choosing `ADL(4, 2, 10, 2) + COVID` over the raw AIC boundary:** While raw AIC continues pushing `unrate` to the upper cap (`q_2 = 12`, driven by late 2021 post-reopening echoes), `ADL(4, 2, 12, 2)+COVID` re-introduces serial correlation (`BG(4) p =` `r sprintf("%.4f", qu12_row$BG4_p)`, `BG(12) p =` `r sprintf("%.4f", qu12_row$BG12_p)`). By contrast, **`ADL(4, 2, 10, 2) + COVID`** clears serial correlation across every horizon (`BG(1) p =` `r sprintf("%.3f", qu10_row$BG1_p)`, `BG(4) p =` `r sprintf("%.3f", qu10_row$BG4_p)`, `BG(12) p =` `r sprintf("%.3f", qu10_row$BG12_p)` on $N = 773$, and `BG(1) p =` `r sprintf("%.3f", bg_pref$BG1["p"])`, `BG(4) p =` `r sprintf("%.3f", bg_pref$BG4["p"])`, `BG(12) p =` `r sprintf("%.3f", bg_pref$BG12["p"])` on the full `1961:06--2025:12` sample, $N = 775$) while preserving virtually identical long-run multipliers (`unc` multiplier `-34.55` vs `-34.12` at `q_2 = 12`). We retain `ADL(4, 2, 10, 2) + COVID` as our preferred stationary model.
+
+## Residual Diagnostics and Parameter Stability
+
+```{r adl-diagnostics-plot, fig.width=8.5, fig.height=4.0, out.width="88%", fig.cap="OLS-CUSUM and Recursive CUSUM Parameter Stability Tests on Preferred ADL(4,2,10,2)+COVID Residuals"}
+bp_pref <- bptest(adl_stat_pref)
+lb_pref <- LjungBox(adl_stat_pref, nlag = 12, fitdf = 4)
+
+# Extract the pre-aligned design matrix directly so strucchange avoids dynlm ts-lag indexing bugs
+run_efp_adl <- function(fit, type = c("OLS-CUSUM", "Rec-CUSUM")) {
+  type <- match.arg(type)
+  y_vec <- as.numeric(model.response(model.frame(fit)))
+  X_mat <- model.matrix(fit)[, -1, drop = FALSE]
+  efp(y_vec ~ X_mat, type = type)
+}
+
+cusum_ols_full <- run_efp_adl(adl_stat_pref, "OLS-CUSUM")
+cusum_rec_full <- run_efp_adl(adl_stat_pref, "Rec-CUSUM")
+sc_ols_full    <- sctest(cusum_ols_full)
+sc_rec_full    <- sctest(cusum_rec_full)
+
+t_res_full   <- time(residuals(adl_stat_pref))
+ols_pk_idx   <- which.max(abs(cusum_ols_full$process[-1]))
+ols_pk_time  <- t_res_full[ols_pk_idx]
+ols_pk_year  <- floor(ols_pk_time + 1e-6)
+ols_pk_month <- round((ols_pk_time - ols_pk_year) * 12) + 1L
+
+# Post-1985 subsample checks whether full-sample instability reflects pre-1985 / post-2000 regime shifts
+t_gm <- c(1985, 1)
+adl_post85 <- dynlm(
+  g ~ L(g, 1:4) + unc + L(unc, 1:2) + unrate + L(unrate, 1:10) + dfed + L(dfed, 1:2) +
+    d2020_03 + d2020_04 + d2020_05 + d2020_06,
+  start = t_gm
+)
+cusum_rec_post85 <- run_efp_adl(adl_post85, "Rec-CUSUM")
+sc_rec_post85    <- sctest(cusum_rec_post85)
+
+par(mfrow = c(1, 2), mar = c(4.0, 4.0, 3.2, 1.2), cex.main = 0.92)
+plot(cusum_ols_full, main = "OLS-CUSUM: ADL(4,2,10,2)+COVID")
+plot(cusum_rec_full, main = "Recursive CUSUM (1961:06-2025:12)")
+par(mfrow = c(1, 1))
+```
+
+Testing serial correlation and stability on the residuals of `ADL(4, 2, 10, 2) + COVID` yields clear diagnostic conclusions:
+
+- **Serial correlation ($H_0$: no error autocorrelation up to order $m$):** Breusch-Godfrey LM tests fail to reject at all horizons (`BG(1) p =` `r round(bg_pref$BG1["p"], 3)`, `BG(4) p =` `r round(bg_pref$BG4["p"], 3)`, `BG(12) p =` `r round(bg_pref$BG12["p"], 3)`), and Ljung-Box confirms no evidence against white noise ($Q(12) p = `r round(lb_pref[12, 'p-value'], 3)`$). Note that checking autoregressive roots of $\hat{\alpha}(z)$ for a unit root is redundant here because $g_t$ is already verified stationary $I(0)$.
+- **Parameter stability ($H_0$: regression parameters and unconditional mean are constant over the entire 1961:06--2025:12 sample):** Both the OLS-CUSUM ($p = `r round(sc_ols_full$p.value, 4)`$) and Recursive CUSUM ($p = `r round(sc_rec_full$p.value, 4)`$) on the ADL residuals cross the 5% boundaries, rejecting full-sample parameter constancy. Specifically, the OLS-CUSUM displays a pronounced hump peaking in **`r sprintf("%d:%02d", ols_pk_year, ols_pk_month)`**, pinpointing the post-2000 secular slowdown in U.S. mean industrial growth documented in Part 1 alongside the pre-1984 high-volatility regime. As a remedy check, re-estimating the model on the post-1985 subsample restores recursive CUSUM stability ($p = `r round(sc_rec_post85$p.value, 3)`$); following the Part 2 case instructions, we retain the full 1960:07--2025:12 period for subsequent sections while noting this structural mean shift (and avoiding an ad-hoc step break dummy in cointegration equations where data-mined break dummies alter Ericsson-MacKinnon and PSS asymptotic distributions).
+
+## Preferred Stationary Model Estimates
+
+```{r adl-coef-table}
+# Breusch-Pagan strongly rejects homoskedasticity (p < 1e-9), so HC1 robust SEs are required
+# for valid hypothesis tests across pre/post-1984 volatility regimes
+vc_hc1 <- vcovHC(adl_stat_pref, type = "HC1")
+ct_ols <- coeftest(adl_stat_pref)
+ct_hc1 <- coeftest(adl_stat_pref, vcov. = vc_hc1)
+
+key_terms <- c(
+  "(Intercept)", "L(g, 1:4)1", "L(g, 1:4)2", "L(g, 1:4)3", "L(g, 1:4)4",
+  "unc", "L(unc, 1:2)1", "L(unc, 1:2)2",
+  "unrate", "L(unrate, 1:10)1", "dfed", "L(dfed, 1:2)1", "L(dfed, 1:2)2",
+  "d2020_03", "d2020_04", "d2020_05", "d2020_06"
+)
+
+coef_tab <- data.frame(
+  Term = key_terms,
+  Estimate = ct_ols[key_terms, "Estimate"],
+  OLS_SE   = ct_ols[key_terms, "Std. Error"],
+  HC1_SE   = ct_hc1[key_terms, "Std. Error"],
+  HC1_p    = ct_hc1[key_terms, "Pr(>|t|)"],
+  row.names = NULL
+)
+knitr::kable(
+  coef_tab,
+  digits = 4,
+  col.names = c("Term", "Estimate", "OLS SE", "HC1 SE", "HC1 p-value"),
+  caption = "Selected Estimates for Stationary ADL(4,2,10,2)+COVID"
+)
+```
+
+The Breusch-Pagan test ($H_0$: homoskedastic conditional error variance) decisively rejects constant variance ($p = `r format.pval(bp_pref$p.value, digits = 3)`$), reflecting lower macroeconomic volatility after 1984 alongside recession clusters. Consequently, White heteroskedasticity-consistent (HC1) standard errors are reported alongside conventional OLS standard errors (noting that White standard errors correct inference for heteroskedasticity while serial correlation had to be eliminated via lag specification). Contemporaneous macro uncertainty exerts a sharp contractionary effect on annualized industrial production growth ($\hat{\beta}_{\text{unc}} = `r round(ct_ols['unc', 'Estimate'], 2)`$, HC1 $p = `r round(ct_hc1['unc', 'Pr(>|t|)'], 4)`$), and the total effect of each regressor is evaluated below through its full dynamic IRF and long-run multiplier rather than its lag-0 coefficient alone.
+
+## Short-Run Impact, Long-Run Multipliers and Uncertainty IRF (Part 2.1c)
+
+We quantify the dynamic transmission of a one-standard-deviation uncertainty shock ($\sigma_{\text{unc}} = `r round(sd(unc), 5)`$) in our preferred stationary `ADL(4, 2, 10, 2) + COVID` model using 95% bootstrap confidence bands ($B = 999$ replications). Since $g_t = 1200 \Delta \ln(\text{INDPRO}_t)$ measures annualized monthly growth in percentage points, cumulative IP level effects in percent are obtained by summing $g_t$ IRFs and dividing by 12.
+
+```{r adl-lr-multipliers}
+s_unc <- sd(unc)
+
+lr_stat <- long_run_adl(adl_stat_pref, x = c("unc", "unrate", "dfed"))
+cf_stat <- coef(adl_stat_pref)
+alpha1_stat <- 1 - sum(cf_stat[grepl("^L\\(g,", names(cf_stat))])
+
+lr_stat_tab <- data.frame(
+  variable = rownames(lr_stat$table),
+  estimate = lr_stat$table$estimate,
+  se       = lr_stat$table$se,
+  z        = lr_stat$table$estimate / lr_stat$table$se,
+  p_value  = 2 * pnorm(-abs(lr_stat$table$estimate / lr_stat$table$se)),
+  row.names = NULL
+)
+# Scale only unc by 1 SD (~0.070) since a 1-unit index jump represents an unrealistic ~14-SD shock,
+# keeping unrate and dfed in natural 1 pp units
+lr_stat_tab$OneSD_Effect <- lr_stat_tab$estimate * c(s_unc, 1, 1)
+
+knitr::kable(
+  lr_stat_tab,
+  digits = 4,
+  col.names = c(
+    "Regressor", "Long-Run Mult.", "Delta SE",
+    "z-stat", "p-value", "Scaled (1 SD/1pp)"
+  ),
+  caption = "Long-Run Growth Multipliers from Stationary ADL(4,2,10,2)+COVID"
+)
+```
+
+The long-run growth multiplier evaluates the cumulative steady-state response of annualized industrial production growth, scaling the sum of dynamic distributed-lag coefficients by the autoregressive persistence factor $\hat{\alpha}(1) = `r round(alpha1_stat, 4)`$. Because macro uncertainty moves in narrow decimal units ($\sigma_{\text{unc}} = `r round(s_unc, 4)`$), its raw multiplier of `r round(lr_stat_tab$estimate[1], 2)` is scaled by one standard deviation, producing a permanent annual growth penalty of **`r round(lr_stat_tab$OneSD_Effect[1], 2)` percentage points** (Delta method $z = `r round(lr_stat_tab$z[1], 2)`$, $p < 0.001$). In levels, this permanent drag causes the output path to drift continuously below baseline. For the unemployment rate, the small positive long-run multiplier of `r round(lr_stat_tab$OneSD_Effect[2], 2)` percentage points per 1 pp increase reflects dynamic rebound adjustments across the 10 distributed lags, offsetting the acute contemporaneous drop of `r round(ct_ols['unrate', 'Estimate'], 2)` percentage points. For the policy rate change, the positive long-run multiplier of `r round(lr_stat_tab$OneSD_Effect[3], 2)` percentage points ($p < 0.001$) captures systematic policy endogeneity, as the Federal Reserve raises rates during sustained industrial expansions.
+
+```{r adl-irf-plot, fig.width=8.5, fig.height=4.0, out.width="88%", fig.cap="Dynamic Responses of IP Growth and Cumulative Level to a +1 SD Uncertainty Shock"}
+# Pass the full multivariate ts matrix (including COVID dummies) required by the updated boot_irf_adl signature
+boot_data_stat <- ts.union(
+  g = g, unc = unc, unrate = unrate, dfed = dfed,
+  d2020_03 = d2020_03, d2020_04 = d2020_04, d2020_05 = d2020_05, d2020_06 = d2020_06
+)
+set.seed(123)
+boot_stat <- boot_irf_adl(
+  adl_stat_pref, data = boot_data_stat, H = 36, vars = "unc", shock = s_unc, B = 999
+)
+pt_prof   <- compute_irf_adl(
+  adl_stat_pref, H = 36, vars = "unc", shock = s_unc
+)
+# Cross-check bootstrap point estimates against exact analytical recursion
+max_diff_stat <- max(abs(boot_stat$irf$unc$estimate - pt_prof$irf_df$unc))
+
+df_g   <- boot_stat$irf$unc
+df_lvl <- boot_stat$cirf$unc
+# Divide cumulative annualized growth IRFs by 12 to express log IP level deviations in %
+df_lvl[, c("estimate", "lower", "upper")] <- df_lvl[, c("estimate", "lower", "upper")] / 12
+
+par(mfrow = c(1, 2), mar = c(4.0, 4.0, 3.2, 1.2), cex.main = 0.90)
+plot(df_g$h, df_g$estimate, type = "l", lwd = 2, col = "#1f4e79",
+     ylim = range(c(df_g$lower, df_g$upper, 0)),
+     xlab = "Horizon (Months)", ylab = "Annualized Growth (pp)",
+     main = "Dynamic Response: IP Growth", bty = "l")
+polygon(c(df_g$h, rev(df_g$h)), c(df_g$lower, rev(df_g$upper)),
+        col = adjustcolor("#1f4e79", alpha.f = 0.16), border = NA)
+lines(df_g$h, df_g$estimate, lwd = 2, col = "#1f4e79")
+abline(h = 0, lty = 2, col = "firebrick")
+
+plot(df_lvl$h, df_lvl$estimate, type = "l", lwd = 2, col = "#1b7837",
+     ylim = range(c(df_lvl$lower, df_lvl$upper, 0)),
+     xlab = "Horizon (Months)", ylab = "IP Level (%)",
+     main = "Cumulative IP Level Response", bty = "l")
+polygon(c(df_lvl$h, rev(df_lvl$h)), c(df_lvl$lower, rev(df_lvl$upper)),
+        col = adjustcolor("#1b7837", alpha.f = 0.16), border = NA)
+lines(df_lvl$h, df_lvl$estimate, lwd = 2, col = "#1b7837")
+abline(h = 0, lty = 2, col = "firebrick")
+par(mfrow = c(1, 1))
+```
+
+A temporary one-standard-deviation uncertainty shock triggers an immediate drop of **`r round(df_g$estimate[1], 2)` percentage points** in annualized growth (equivalent to a `r round(df_lvl$estimate[1], 3)`% drop in the level of industrial production). This is followed by a sharp rebound at $h = 1$ (`r round(df_g$estimate[2], 2)` pp) and a secondary contraction at $h = 2$ (`r round(df_g$estimate[3], 2)` pp), matching theoretical wait-and-see behavior where firms postpone capital investment and subsequently restock inventories.
+
+The mathematical relationship between the growth and level responses follows directly from the definition $g_t = 1200 \Delta \ln(\text{INDPRO}_t)$: the cumulative level response at horizon $h$ in percent is obtained by summing the growth responses from $s = 0$ to $h$ and dividing by 12, $\text{IR}^y(h) = \frac{1}{12} \sum_{s=0}^h \text{IR}^{\Delta y}(s)$. Conversely, first-differencing the level response recovers the growth response.
+
+```{r adl-irf-table}
+irf_stat_view <- data.frame(
+  Horizon = c(0, 1, 2, 3, 6, 12, 24, 36),
+  Growth_Est = df_g$estimate[c(1, 2, 3, 4, 7, 13, 25, 37)],
+  Growth_Low = df_g$lower[c(1, 2, 3, 4, 7, 13, 25, 37)],
+  Growth_High = df_g$upper[c(1, 2, 3, 4, 7, 13, 25, 37)],
+  Level_Pct = df_lvl$estimate[c(1, 2, 3, 4, 7, 13, 25, 37)]
+)
+knitr::kable(
+  irf_stat_view,
+  digits = 3,
+  col.names = c("h (Months)", "Growth Est (pp)", "95% Lower", "95% Upper", "Cum. IP Level (%)"),
+  caption = "Stationary ADL Impulse Responses to a +1 SD Uncertainty Shock"
+)
+```
+
+By the sixth month, growth fluctuations dissipate completely, while the cumulative output level settles permanently at **-0.20%** (with a 95% bootstrap interval between -0.26% and -0.14%). Note that standard residual bootstrap bands resample $\hat{\varepsilon}_t$ assuming independent and identically distributed (i.i.d.) homoskedastic errors; because the Breusch-Pagan test rejected homoskedasticity ($p = `r format.pval(bp_pref$p.value, digits = 3)`$), i.i.d. resampling averages across calm and volatile decades and can slightly understate band width during high-volatility regimes, although serial independence holds cleanly.
+
+This divergence between growth recovery and level persistence illustrates **economic hysteresis** under an imposed unit root in $IP_t$. Once growth returns to its baseline mean, the initial level loss remains permanently embedded in log output. For a **permanent** one-standard-deviation increase in `unc` (equivalent to a one-off shock hitting in every period $t, t+1, \dots$), annualized IP growth falls permanently by **`r abs(round(lr_stat_tab$OneSD_Effect[1], 2))` percentage points** per year, causing the cumulative IP level path to decline linearly without bound ($-\infty$ as $h \to \infty$).
+
+# Two-Step Engle-Granger Cointegration and Error-Correction Model (Part 2.2)
+
+## Candidate Variables & Residual-Based Unit Root Test (Step 1)
+
+Engle-Granger two-step cointegration analysis requires variables integrated of order $I(1)$. From Section 1 and Part 1, two series are unambiguously $I(1)$: **log industrial production ($IP_t$)** and the **federal funds rate ($r_t$)** (`fedfunds`). Economic theory offers weak support for a stationary linear equilibrium between trending real log output and a nominal short-term policy rate without productivity or inflation shifters. Our baseline static specification includes an **intercept without a linear deterministic trend** (`IP ~ fedfunds`), because cointegration asks whether stochastic trends cancel without relying on an exogenous deterministic time trend to absorb $IP_t$'s drift. Because $IP_t$ contains a positive drift while `fedfunds` is driftless, we also estimate a trend-augmented static specification (`IP ~ trend + fedfunds`) alongside a trivariate sensitivity check (`IP ~ fedfunds + unrate`) to verify robustness across deterministic choices.
+
+```{r engle-granger-step1, fig.width=8.5, fig.height=3.6, out.width="86%", fig.cap="Residuals from Static Levels Regressions (Engle-Granger Step 1)"}
+static_2v    <- dynlm(IP ~ fedfunds)
+res_2v       <- resid(static_2v)
+
+static_2v_tr <- dynlm(IP ~ trend(IP) + fedfunds)
+res_2v_tr    <- resid(static_2v_tr)
+
+static_3v    <- dynlm(IP ~ fedfunds + unrate)
+res_3v       <- resid(static_3v)
+
+par(mfrow = c(1, 2), mar = c(3.6, 3.8, 2.3, 1.0))
+plot_ts_clean(res_2v, main = "Static Resid: IP ~ fedfunds (Const.)", ylab = "Residual", hlines = 0)
+plot_ts_clean(res_2v_tr, main = "Static Resid: IP ~ trend + fedfunds", ylab = "Residual", hlines = 0)
+par(mfrow = c(1, 1))
+
+# Use type = "none" on OLS residuals because their zero-mean property holds by construction;
+# adding a constant or trend wastes degrees of freedom and invalidates MacKinnon CVs
+adf_res2_aic    <- extract_adf(res_2v,    "none", "AIC", 12)
+adf_res2_bic    <- extract_adf(res_2v,    "none", "BIC", 12)
+adf_res2_tr_aic <- extract_adf(res_2v_tr, "none", "AIC", 12)
+adf_res3_aic    <- extract_adf(res_3v,    "none", "AIC", 12)
+
+# Effective sample count after differencing and lag truncation feeds MacKinnon's response surface
+Teff_2    <- length(res_2v)    - 1 - adf_res2_aic$lags
+Teff_2_tr <- length(res_2v_tr) - 1 - adf_res2_tr_aic$lags
+Teff_3    <- length(res_3v)    - 1 - adf_res3_aic$lags
+
+cf_2v    <- coef(summary(static_2v))["fedfunds", ]
+cf_2v_tr <- coef(summary(static_2v_tr))["fedfunds", ]
+cf_3v    <- coef(summary(static_3v))["fedfunds", ]
+
+eg_tab <- data.frame(
+  Spec = c(
+    "IP ~ fedfunds (Const., AIC)",
+    "IP ~ fedfunds (Const., BIC)",
+    "IP ~ trend + fedfunds (Const.+Trend, AIC)",
+    "IP ~ fedfunds + unrate (Const., AIC)"
+  ),
+  Slope_t = c(
+    sprintf("%.2f (%.2f)", cf_2v["Estimate"], cf_2v["t value"]),
+    sprintf("%.2f (%.2f)", cf_2v["Estimate"], cf_2v["t value"]),
+    sprintf("%.2f (%.2f)", cf_2v_tr["Estimate"], cf_2v_tr["t value"]),
+    sprintf("%.2f (%.2f)", cf_3v["Estimate"], cf_3v["t value"])
+  ),
+  Static_R2 = c(
+    summary(static_2v)$r.squared,
+    summary(static_2v)$r.squared,
+    summary(static_2v_tr)$r.squared,
+    summary(static_3v)$r.squared
+  ),
+  ADF_Lags = c(adf_res2_aic$lags, adf_res2_bic$lags, adf_res2_tr_aic$lags, adf_res3_aic$lags),
+  Resid_ADF = c(adf_res2_aic$stat, adf_res2_bic$stat, adf_res2_tr_aic$stat, adf_res3_aic$stat),
+  MK_5pct = c(
+    mackinnon_cv(2, "5%", Teff_2, "c"),
+    mackinnon_cv(2, "5%", length(res_2v) - 1 - adf_res2_bic$lags, "c"),
+    mackinnon_cv(2, "5%", Teff_2_tr, "ct"),
+    mackinnon_cv(3, "5%", Teff_3, "c")
+  )
+)
+
+knitr::kable(
+  eg_tab,
+  digits = 3,
+  col.names = c("Static Relation", "Slope (t-stat)", "R-squared", "Lags", "Resid ADF", "MK 5% CV"),
+  caption = "Engle-Granger Step 1 Residual Cointegration Tests (MacKinnon 2010 CVs)"
+)
+```
+
+As reported in Table 8, static OLS estimation of $IP_t$ on $\text{fedfunds}_t$ delivers a negative slope (`r sprintf("%.2f", coef(static_2v)["fedfunds"])`, flipping sign to `r sprintf("%.2f", coef(static_2v_tr)["fedfunds"])` when a linear trend is added) and inflated conventional $t$-statistics (`r sprintf("%.2f", cf_2v["t value"])`). Testing $H_0$: unit root in the static residual (no cointegration) using an ADF regression without constant or trend against **MacKinnon (2010)** critical values (calibrated to $K$ $I(1)$ variables including $IP_t$ and the static deterministic specification), every specification fails to reject: $`r sprintf("%.3f", adf_res2_aic$stat)` > `r sprintf("%.3f", mackinnon_cv(2, "5%", Teff_2, "c"))`$ ($K = 2$, constant only), $`r sprintf("%.3f", adf_res2_tr_aic$stat)` > `r sprintf("%.3f", mackinnon_cv(2, "5%", Teff_2_tr, "ct"))`$ ($K = 2$, constant + trend), and $`r sprintf("%.3f", adf_res3_aic$stat)` > `r sprintf("%.3f", mackinnon_cv(3, "5%", Teff_3, "c"))`$ ($K = 3$, constant only).
+
+This non-cointegration finding carries stark implications for static OLS: **without cointegration, the static regression is spurious and the OLS slope estimator $\hat{\beta}_1$ itself is inconsistent** (converging to a non-degenerate random functional of Brownian motions rather than the true parameter, as illustrated by its dramatic sign flip from `-55.43` to `+14.38` upon detrending), while conventional standard errors fail and $t$-statistics diverge at rate $\sqrt{T}$. By contrast, **if cointegration held**, static OLS would be **super-consistent** (converging at rate $1/T$), yet conventional $t$-statistics would remain non-standard whenever the static model omits short-run dynamics and endogeneity.
+
+## Two-Step Error-Correction Model Estimation (Step 2)
+
+Retaining the clean short-run dynamics `(4, 2, 10, 2) + 2020:03--2020:06` on the fixed sample (`1961:06--2025:12`), we augment the dynamic specification with the lagged static equilibrium residual $\hat{\varepsilon}_{t-1} = IP_{t-1} - \hat{\beta}_0 - \hat{\beta}_1 \text{fedfunds}_{t-1}$ (and verify sensitivity using the trend-augmented static residual $\hat{\varepsilon}_{t-1}^{\text{tr}}$) to estimate the two-step Error-Correction Model (ECM).
+
+```{r engle-granger-step2}
+ec_2v <- res_2v
+ecm_2step <- dynlm(
+  g ~ L(ec_2v, 1) + L(g, 1:4) + unc + L(unc, 1:2) + unrate + L(unrate, 1:10) +
+    dfed + L(dfed, 1:2) + d2020_03 + d2020_04 + d2020_05 + d2020_06,
+  start = t0_fixed
+)
+
+ec_2v_tr <- res_2v_tr
+ecm_2step_tr <- dynlm(
+  g ~ L(ec_2v_tr, 1) + L(g, 1:4) + unc + L(unc, 1:2) + unrate + L(unrate, 1:10) +
+    dfed + L(dfed, 1:2) + d2020_03 + d2020_04 + d2020_05 + d2020_06,
+  start = t0_fixed
+)
+
+bg_ecm2    <- bg_row(ecm_2step, c(1, 4, 12))
+ec_coef    <- coef(summary(ecm_2step))["L(ec_2v, 1)", ]
+ec_tr_coef <- coef(summary(ecm_2step_tr))["L(ec_2v_tr, 1)", ]
+ec_hc1     <- coeftest(ecm_2step, vcov. = vcovHC(ecm_2step, type = "HC1"))["L(ec_2v, 1)", ]
+
+em_1     <- em_cv(2, "1%", Inf, "c")
+em_5     <- em_cv(2, "5%", Inf, "c")
+em_5_tr  <- em_cv(2, "5%", Inf, "ct")
+
+# Under a maintained cointegrating vector (e.g., H0: -alpha = -0.1), the nuisance parameter
+# problem vanishes and standard asymptotic normal t-inference applies
+t_hyp_minus01 <- (ec_coef["Estimate"] - (-0.1)) / ec_coef["Std. Error"]
+p_hyp_minus01 <- 2 * pnorm(-abs(t_hyp_minus01))
+
+ecm2_tab <- data.frame(
+  Metric = c(
+    "ECT Estimate (-alpha, Const. Static)", "OLS Std. Error / HC1 Std. Error",
+    "t_ECM (H0: alpha = 0, Const. Static)",
+    "Ericsson-MacKinnon Table 3 5% / 1% CV (K=2, theta_inf)",
+    "Trend Sensitivity: t_ECM (Const.+Trend Static)",
+    "Ericsson-MacKinnon Table 4 5% CV (K=2, theta_inf)",
+    "Maintained-Coint. t (H0: -alpha = -0.1, N(0,1))",
+    "BG(4) p-value / BG(12) p-value"
+  ),
+  Value = c(
+    sprintf("%.5f", ec_coef["Estimate"]),
+    sprintf("%.5f / %.5f", ec_coef["Std. Error"], ec_hc1["Std. Error"]),
+    sprintf("%.3f", ec_coef["t value"]),
+    sprintf("%.4f / %.4f", em_5, em_1),
+    sprintf("%.3f", ec_tr_coef["t value"]),
+    sprintf("%.4f", em_5_tr),
+    sprintf("%.2f", t_hyp_minus01),
+    sprintf("%.3f / %.3f", bg_ecm2$BG4["p"], bg_ecm2$BG12["p"])
+  )
+)
+
+knitr::kable(ecm2_tab, col.names = c("Diagnostic / Test", "Value"),
+             caption = "Two-Step ECM Estimation and Ericsson-MacKinnon Inference")
+```
+
+The two-step ECM passes serial-correlation checks without needing extra lags (`BG(4) p =` `r round(bg_ecm2$BG4["p"], 3)`, `BG(12) p =` `r round(bg_ecm2$BG12["p"], 3)`). Conceptually, **this ECM cointegration test differs fundamentally from the Engle-Granger residual test in Section 2.2.1**: Engle-Granger tests whether the static equilibrium gap $\hat{\varepsilon}_t$ has a unit root (implicitly imposing common-factor restrictions that weaken finite-sample power), whereas the ECM test ($H_0: \alpha = 0$ versus $H_1: \alpha > 0$) uses the left-tail $t$-statistic on $-\hat{\alpha}$ to test whether $\Delta IP_t$ **actively corrects** last month's equilibrium gap, gaining power by separating rich short-run dynamics from long-run adjustment.
+
+Under $H_0: \alpha = 0$, the equilibrium gap drops out of the DGP, making $t_{\text{ECM}}$ non-standard: we compare against **Ericsson-MacKinnon (2002)** asymptotic $\theta_\infty$ critical values for $K = 2$ $I(1)$ variables (including $IP_t$), using $\theta_\infty$ because the finite-sample $1/T$ correction is calibrated to joint estimation rather than the static-residual route. With a constant-only static equation (Table 3), $t_{\text{ECM}} = `r round(ec_coef["t value"], 3)`$ marginally crosses the 5% cutoff (`r em_5`, failing at 1%, `r em_1`, and yielding $t = `r round(ec_hc1["t value"], 3)`$ under White HC1 SEs). Crucially, **making the alternative choice on the trend overturns this marginal rejection**: with a linear trend in the static regression (Table 4), $t_{\text{ECM}}$ collapses to **`r round(ec_tr_coef["t value"], 3)`** (far above the 5% cutoff `r em_5_tr`). Even in the constant-only model, the estimated monthly adjustment coefficient of `-0.00228` corrects just **0.23% of a disequilibrium gap per month** (a half-life of $\approx 303$ months or 25.3 years), confirming that $-3.366$ captures $IP_t$'s positive drift differential rather than genuine economic cointegration. Finally, **assuming cointegration held**, the error-correction term would be stationary $I(0)$ and **standard normal critical values** ($\pm 1.96$ at 5%) would apply to hypotheses such as $H_0: -\alpha = -0.1$ ($t = `r round(t_hyp_minus01, 2)`$, decisively rejected).
+
+# Levels ADL, Unrestricted ECM and PSS Bounds Testing (Part 2.3)
+
+## Nesting the Stationary Model in Levels & UECM Reparameterization
+
+Because `unrate` showed borderline unit-root/KPSS persistence in Section 1, pretesting uncertainty can distort fixed-$I(1)$ cointegration cutoffs. Following Pesaran, Shin, and Smith (2001), we embed the `(4, 2, 10, 2)` short-run structure directly inside a levels **ADL(5, 2, 10, 3)** model for $IP_t$ and express it algebraically as an **Unrestricted ECM (UECM)** with an unrestricted constant and no time trend (**Case III**, $k = 3$ regressors: `unc`, `unrate`, `fedfunds`). Specifically, lag orders increase by one strictly for the variables that entered the stationary ADL in first differences (`IP` rises from 4 to 5 and `fedfunds` from 2 to 3), while `unc` (lag 2) and `unrate` (lag 10) preserve their existing level lag counts; constructing the UECM short-run block with true first differences (`dunc`, `dunrate`, `dfed`) guarantees exact algebraic equivalence free of level-term collinearity.
+
+```{r pss-uecm-model}
+# ADL(5,2,10,3) in levels algebraically nests the stationary (4,2,10,2) differenced dynamics
+adl_levels <- dynlm(
+  IP ~ L(IP, 1:5) + unc + L(unc, 1:2) + unrate + L(unrate, 1:10) +
+    fedfunds + L(fedfunds, 1:3) + d2020_03 + d2020_04 + d2020_05 + d2020_06,
+  start = t0_fixed
+)
+
+uecm_mod <- dynlm(
+  g ~ L(IP, 1) + L(unc, 1) + L(unrate, 1) + L(fedfunds, 1) +
+    L(g, 1:4) + dunc + L(dunc, 1) + dunrate + L(dunrate, 1:9) + dfed + L(dfed, 1:2) +
+    d2020_03 + d2020_04 + d2020_05 + d2020_06,
+  start = t0_fixed
+)
+
+# Restricted UECM drops all four lagged level terms to test the PSS Step 1 joint exclusion null
+uecm_rest <- dynlm(
+  g ~ L(g, 1:4) + dunc + L(dunc, 1) + dunrate + L(dunrate, 1:9) + dfed + L(dfed, 1:2) +
+    d2020_03 + d2020_04 + d2020_05 + d2020_06,
+  start = t0_fixed
+)
+
+# Verify exact algebraic equivalence between levels ADL and its UECM reparameterization
+equiv_diff <- max(abs(resid(adl_levels) - resid(uecm_mod)))
+bg_lvl     <- bg_row(adl_levels, c(1, 4, 12))
+
+# PSS Step 1: F-test on joint exclusion of the 4 lagged level terms (Case III, k = 3)
+pss_anova <- anova(uecm_rest, uecm_mod)
+pss_F     <- as.numeric(pss_anova$F[2])
+
+# PSS Step 2: t-statistic on L(IP, 1) checks whether adjustment runs through the dependent variable
+uecm_cf <- coef(summary(uecm_mod))
+pss_t   <- as.numeric(uecm_cf["L(IP, 1)", "t value"])
+
+lvl_coefs <- uecm_cf[c("L(IP, 1)", "L(unc, 1)", "L(unrate, 1)", "L(fedfunds, 1)"), ]
+knitr::kable(
+  lvl_coefs,
+  digits = 4,
+  caption = "UECM Long-Run Level Coefficients (ADL(5,2,10,3)+COVID Reparameterization)"
+)
+```
+
+Estimating the levels ADL(5, 2, 10, 3) specification and reparameterizing it into the linear Unrestricted ECM (UECM) produces numerically identical residuals (`max |diff| =` `r formatC(equiv_diff, format = "e", digits = 2)`), and Breusch-Godfrey tests confirm clean serial-correlation diagnostics without needing further lag extensions (`BG(1) p =` `r round(bg_lvl$BG1["p"], 3)`, `BG(4) p =` `r round(bg_lvl$BG4["p"], 3)`, `BG(12) p =` `r round(bg_lvl$BG12["p"], 3)`). If all variables were strictly $I(1)$, Ericsson-MacKinnon critical values would depend on $K$ (including $IP_t$) and the deterministic specification; because our regressors mix $I(0)$ (`unc`), borderline persistent (`unrate`), and $I(1)$ (`fedfunds`) series while ADF pretests suffer from low finite-sample power, the **Pesaran, Shin, and Smith (2001) bounds test** provides valid $I(0)$ and $I(1)$ bounds without pretesting classification error.
+
+```{r pss-bounds-table}
+lr_lvl <- long_run_adl(adl_levels, x = c("unc", "unrate", "fedfunds"))
+est_lr <- lr_lvl$table$estimate
+W_lr   <- drop(t(est_lr) %*% solve(lr_lvl$vcov) %*% est_lr)
+p_W_lr <- pchisq(W_lr, df = length(est_lr), lower.tail = FALSE)
+
+pss_summary <- data.frame(
+  Step = c(
+    "Step 1: Joint F-test (Case III, k=3)",
+    "Step 2: ECM t-test on L(IP, 1)",
+    "Step 3: Joint Wald on Long-Run Slopes"
+  ),
+  Statistic = c(pss_F, pss_t, W_lr),
+  Bound_5_I0 = c(3.23, -2.86, NA),
+  Bound_5_I1 = c(4.35, -3.78, NA),
+  Bound_1_I1 = c(5.61, -4.37, NA),
+  Outcome = c(
+    "Reject above 1% I(1) bound -> Check Step 2",
+    "Inconclusive at 5%; fails I(1) & 1% I(0) bounds",
+    sprintf("p = %.4f (valid only given alpha > 0)", p_W_lr)
+  )
+)
+knitr::kable(
+  pss_summary,
+  digits = 3,
+  col.names = c("PSS Test Step", "Stat", "5% I(0)", "5% I(1)", "1% I(1)", "Conclusion"),
+  caption = "Pesaran-Shin-Smith (2001) Three-Step Bounds Test Results (Tables CI(iii) & CII(iii))"
+)
+```
+
+Applying the three-step PSS bounds procedure for **Case III** (unrestricted intercept, no trend) with **$k = 3$ regressors** (excluding $IP_t$):
+
+1. *Step 1 (Joint $F$-test, $H_0: \pi_y = \pi_{\text{unc}} = \pi_{\text{unrate}} = \pi_{\text{fedfunds}} = 0$):* $F = `r round(pss_F, 3)`$ exceeds the 1% upper $I(1)$ bound of 5.61. Crucially, **an $F$-rejection alone never establishes cointegration**: stationary regressors (`unc`, `unrate`) can enter with non-zero lagged level coefficients ($\pi_x \neq 0$) that push $\Delta IP_t$ around even when $IP_t$ never error-corrects ($\pi_y = 0$). Step 2 is therefore mandatory.
+2. *Step 2 (Bounds $t$-test on $IP_{t-1}$, $H_0: \pi_y = 0$ against Table CII(iii) for $k = 3$):* $t = `r round(pss_t, 3)`$ falls **between** the 5% $I(0)$ bound (`-2.86`) and the 5% $I(1)$ bound (`-3.78`), making the test **inconclusive** at 5% (and failing to reject even the $I(0)$ bound `-3.43` at 1%).
+3. *Step 3 (Long-run slopes under conventional critical values):* Conventional normal/Wald inference on long-run slopes is valid only given cointegration ($\alpha > 0$); moreover, the sole genuine $I(1)$ regressor $\text{fedfunds}_{t-1}$ has $t = `r round(uecm_cf['L(fedfunds, 1)', 't value'], 3)`$ ($p = `r round(uecm_cf['L(fedfunds, 1)', 'Pr(>|t|)'], 3)`$), confirming that the Step 1 $F$-statistic was driven entirely by stationary `unc` and `unrate` levels rather than cointegration with `fedfunds`.
+
+**Comparison with the Two-Step Approach (Section 2.2) and Preferred Method:** Comparing the joint UECM bounds test against the two-step Engle-Granger/ECM procedure, **we prefer the joint UECM / PSS bounds approach**. Whereas the two-step method requires rigid $I(1)$ pretesting (excluding borderline `unrate`), estimates the static relation omitting short-run dynamics (causing finite-sample bias), and produced a fragile 5% border crossing sensitive to detrending, the joint UECM estimates short-run and long-run parameters simultaneously without common-factor restrictions and transparently reveals why lagged levels enter jointly ($\pi_{\text{unc}}, \pi_{\text{unrate}} \neq 0$ while $\pi_y$ remains inconclusive near zero).
+
+```{r pss-implied-multipliers}
+# When alpha(1) sits near zero without cointegration, dividing level sums by alpha(1)
+# causes 0/0 multiplier blowup and invalidates Delta-method standard errors
+cf_lvl <- coef(adl_levels)
+alpha1_lvl <- 1 - sum(cf_lvl[grepl("^L\\(IP,", names(cf_lvl))])
+
+lr_lvl_tab <- data.frame(
+  variable = rownames(lr_lvl$table),
+  estimate = lr_lvl$table$estimate,
+  se       = lr_lvl$table$se,
+  z        = lr_lvl$table$estimate / lr_lvl$table$se,
+  p_value  = 2 * pnorm(-abs(lr_lvl$table$estimate / lr_lvl$table$se)),
+  row.names = NULL
+)
+lr_unc_pct <- lr_lvl_tab$estimate[1] * s_unc / 12
+
+knitr::kable(
+  lr_lvl_tab,
+  digits = 4,
+  col.names = c("Regressor", "Long-Run Est.", "Delta SE", "z-stat", "p-value"),
+  caption = "Implied Long-Run Level Multipliers from Unrestricted Levels ADL [Non-Cointegrated Caution]"
+)
+```
+
+The implied long-run level coefficients divide the sum of regressor level coefficients by $\hat{\alpha}(1) = `r round(alpha1_lvl, 5)`$. Given our inconclusive bounds test and absence of cointegration, **these long-run coefficients are neither economically meaningful nor accompanied by valid standard errors**: dividing by $\hat{\alpha}(1) \approx 0$ induces classic $0/0$ ratio instability, inflating the raw `unc` coefficient to `r round(lr_lvl_tab$estimate[1], 1)` (equivalent to a **`r round(lr_unc_pct, 2)`%** permanent drop in `IP` for a `+1 SD` permanent rise in `unc`) with invalid non-Gaussian Delta-method standard errors.
+
+```{r levels-adl-irf, fig.width=8.5, fig.height=4.0, out.width="88%", fig.cap="Levels ADL Impulse Responses: 36-Month Window vs Long-Run Convergence up to H = 1200 Months"}
+boot_data_lvl <- ts.union(
+  IP = IP, unc = unc, unrate = unrate, fedfunds = fedfunds,
+  d2020_03 = d2020_03, d2020_04 = d2020_04, d2020_05 = d2020_05, d2020_06 = d2020_06
+)
+set.seed(123)
+boot_lvl <- boot_irf_adl(adl_levels, data = boot_data_lvl, H = 36, vars = "unc", shock = s_unc, B = 999)
+pt_lvl   <- compute_irf_adl(adl_levels, H = 36, vars = "unc", shock = s_unc)
+pt_long  <- compute_irf_adl(adl_levels, H = 2500, vars = "unc", shock = s_unc)$irf_df$unc / 12
+perm_long <- cumsum(pt_long)
+max_diff_lvl <- max(abs(boot_lvl$irf$unc$estimate - pt_lvl$irf_df$unc))
+
+lvl_df <- boot_lvl$irf$unc
+# Divide by 12 to convert 1200*log(INDPRO) responses into exact percentage level changes
+lvl_df[, c("estimate", "lower", "upper")] <- lvl_df[, c("estimate", "lower", "upper")] / 12
+lvl_g_est <- c(lvl_df$estimate[1] * 12, diff(lvl_df$estimate) * 12)
+
+par(mfrow = c(1, 2), mar = c(4.0, 4.0, 3.2, 1.2), cex.main = 0.88)
+plot(lvl_df$h, lvl_df$estimate, type = "l", lwd = 2, col = "#7b3294",
+     ylim = range(c(lvl_df$lower, lvl_df$upper, 0)),
+     xlab = "Horizon (Months, H = 36)", ylab = "IP Level (%)",
+     main = "Levels ADL: Short/Medium IP Level", bty = "l")
+polygon(c(lvl_df$h, rev(lvl_df$h)), c(lvl_df$lower, rev(lvl_df$upper)),
+        col = adjustcolor("#7b3294", alpha.f = 0.16), border = NA)
+lines(lvl_df$h, lvl_df$estimate, lwd = 2, col = "#7b3294")
+abline(h = 0, lty = 2, col = "firebrick")
+
+plot(0:1200, pt_long[1:1201], type = "l", lwd = 2, col = "#7b3294",
+     ylim = range(c(pt_long[1:1201], 0)),
+     xlab = "Extended Horizon (Months, H = 1200)", ylab = "IP Level (%)",
+     main = "Extended Horizon: Slow Decay to Zero", bty = "l")
+abline(h = 0, lty = 2, col = "firebrick")
+par(mfrow = c(1, 1))
+```
+
+Evaluating the levels ADL dynamic responses over both a 36-month window and an extended 1200-month (100-year) horizon answers all three economic and inferential questions:
+
+- **Does the level response die out?** Over $h \le 36$, the IP level response appears visually flat (`r round(lvl_df$estimate[37], 3)`% at $h = 36$), mimicking a permanent effect. Extending the horizon reveals that **the level response eventually dies out to zero** (`r round(pt_long[361], 3)`% at $h = 360$, `r round(pt_long[1201], 3)`% at $h = 1200$, and `r round(pt_long[2501], 4)`% at $h = 2500$) because unconstrained OLS estimates $\hat{\alpha}(1) = `r round(alpha1_lvl, 5)` > 0$ (roots strictly inside the stationarity region). Because Step 2 of the bounds test could not reject $\pi_y = 0$, this century-long mean reversion reflects finite-sample point estimation near a unit root rather than true equilibrium restoration.
+- **Unreliability of bootstrap bands:** Residual bootstrap bands are **unreliable** for the levels IRF at medium and long horizons: when $I(1)$ variables fail to cointegrate and the true autoregressive root sits at unity, standard residual bootstrap draws fail to replicate the non-standard Phillips/Sims-Stock-Watson near-unit-root distribution (compounded by conditional heteroskedasticity).
+- **Permanent increase in `unc` and link to the long-run coefficient:** For a permanent `+1 SD` increase in `unc`, the IP level response at horizon $h$ equals the cumulative sum $\sum_{s=0}^h \text{IR}^y(s)$, which converges as $h \to \infty$ directly to the scaled **long-run coefficient** $\hat{\theta}_{\text{unc}} \cdot \sigma_{\text{unc}} / 12 = `r round(lr_unc_pct, 2)`\%$ (`r round(perm_long[37], 2)`% at $h = 36$, `r round(perm_long[361], 2)`% at $h = 360$, and `r round(perm_long[2501], 2)`% at $h = 2500$). Without cointegration, this `-89%` steady-state collapse is a spurious $0/0$ artifact.
+
+# Cross-Specification Impulse Response Comparison (Part 2.4)
+
+We now compare the dynamic growth and cumulative `IP` level responses to a `+1 SD` uncertainty shock across: (1) **Stationary ADL(4,2,10,2)+COVID**, (2) **Two-Step ECM**, and (3) **Levels ADL(5,2,10,3)+COVID**. Notice an important modeling subtlety for the two-step ECM: treating the error-correction term as an exogenous covariate ignores how cumulative changes $\sum \Delta IP$ feed back into $IP_{t+h-1}$ inside the equilibrium residual $\hat{\varepsilon}_{t+h-1} = IP_{t+h-1} - \hat{\beta}_1 - \hat{\beta}_2 r_{t+h-1}$. We compute both the fixed error-correction response and the **closed-loop ECM response** where $IP_{t+h}$ updates $\hat{\varepsilon}_{t+h}$ dynamically along the shock path.
+
+```{r compare-irfs-plot, fig.width=8.5, fig.height=6.2, out.width="88%", fig.cap="Comparison of Transitory and Permanent Uncertainty Shock Responses Across Stationary, ECM, and Levels Models"}
+ecm_cf <- coef(ecm_2step)
+phi_ecm <- unname(ecm_cf[paste0("L(g, 1:4)", 1:4)])
+b_unc_ecm <- unname(ecm_cf[c("unc", "L(unc, 1:2)1", "L(unc, 1:2)2")])
+alpha_ecm <- unname(ecm_cf["L(ec_2v, 1)"])
+
+H_max <- 36
+g_ecm_cl <- numeric(H_max + 1)
+ip_ecm_cl <- numeric(H_max + 1)
+# Close the ECM feedback loop dynamically: standard compute_irf_adl holds ec_2v fixed, whereas
+# here cumulative IP deviations feed back through alpha_ecm at each horizon (holding r_t fixed)
+for (h in 0:H_max) {
+  idx <- h + 1
+  ar_part <- if (h >= 1) sum(sapply(1:min(h, 4), function(m) phi_ecm[m] * g_ecm_cl[h - m + 1])) else 0
+  x_part  <- if (h <= 2) s_unc * b_unc_ecm[h + 1] else 0
+  ec_part <- if (h >= 1) alpha_ecm * ip_ecm_cl[h] else 0
+  g_ecm_cl[idx] <- ar_part + x_part + ec_part
+  ip_ecm_cl[idx] <- if (h == 0) g_ecm_cl[1] else ip_ecm_cl[h] + g_ecm_cl[idx]
+}
+
+# Exogenous-ECT benchmark disables level feedback, isolating differences-only dynamics
+irf_ecm_exog <- compute_irf_adl(ecm_2step, H = H_max, vars = "unc", shock = s_unc)$irf_df$unc
+
+# Permanent +1 SD UNC shock profiles equal cumulative sums of the corresponding transitory responses
+perm_stat_g   <- cumsum(df_g$estimate)
+perm_ecm_g    <- cumsum(g_ecm_cl)
+perm_lvl_g    <- cumsum(lvl_g_est)
+perm_stat_lvl <- cumsum(df_lvl$estimate)
+perm_ecm_lvl  <- cumsum(ip_ecm_cl / 12)
+perm_lvl_lvl  <- cumsum(lvl_df$estimate)
+
+par(mfrow = c(2, 2), mar = c(3.8, 4.0, 2.4, 1.0))
+
+plot(0:36, df_g$estimate, type = "l", lwd = 2.1, col = "#1f4e79",
+     ylim = range(c(df_g$estimate, g_ecm_cl, lvl_g_est, 0)),
+     xlab = "Horizon (Months)", ylab = "Annualized Growth (pp)",
+     main = "Transitory Shock: IP Growth", bty = "l")
+lines(0:36, g_ecm_cl, lwd = 2, col = "#d95f02", lty = 2)
+lines(0:36, lvl_g_est, lwd = 2, col = "#7b3294", lty = 3)
+abline(h = 0, lty = 2, col = "gray50")
+legend("topright", legend = c("Stationary ADL", "2-Step ECM (Closed-Loop)", "Levels ADL"),
+       col = c("#1f4e79", "#d95f02", "#7b3294"), lty = c(1, 2, 3), lwd = 2, bty = "n", cex = 0.78)
+
+plot(0:36, df_lvl$estimate, type = "l", lwd = 2.1, col = "#1f4e79",
+     ylim = range(c(df_lvl$estimate, ip_ecm_cl / 12, lvl_df$estimate, 0)),
+     xlab = "Horizon (Months)", ylab = "IP Level (%)",
+     main = "Transitory Shock: IP Level", bty = "l")
+lines(0:36, ip_ecm_cl / 12, lwd = 2, col = "#d95f02", lty = 2)
+lines(0:36, lvl_df$estimate, lwd = 2, col = "#7b3294", lty = 3)
+abline(h = 0, lty = 2, col = "gray50")
+
+plot(0:36, perm_stat_g, type = "l", lwd = 2.1, col = "#1f4e79",
+     ylim = range(c(perm_stat_g, perm_ecm_g, perm_lvl_g, 0)),
+     xlab = "Horizon (Months)", ylab = "Annualized Growth (pp)",
+     main = "Permanent Shock: IP Growth", bty = "l")
+lines(0:36, perm_ecm_g, lwd = 2, col = "#d95f02", lty = 2)
+lines(0:36, perm_lvl_g, lwd = 2, col = "#7b3294", lty = 3)
+abline(h = 0, lty = 2, col = "gray50")
+
+plot(0:36, perm_stat_lvl, type = "l", lwd = 2.1, col = "#1f4e79",
+     ylim = range(c(perm_stat_lvl, perm_ecm_lvl, perm_lvl_lvl, 0)),
+     xlab = "Horizon (Months)", ylab = "IP Level (%)",
+     main = "Permanent Shock: IP Level", bty = "l")
+lines(0:36, perm_ecm_lvl, lwd = 2, col = "#d95f02", lty = 2)
+lines(0:36, perm_lvl_lvl, lwd = 2, col = "#7b3294", lty = 3)
+abline(h = 0, lty = 2, col = "gray50")
+
+par(mfrow = c(1, 1))
+```
+
+Across all three specifications, the short-horizon dynamic profile ($h = 0, 1, 2$) is highly consistent: contemporaneous output drops by approximately 1.5% to 1.6%, followed by a sharp rebound at $h = 1$ and secondary adjustment at $h = 2$, reflecting identical short-run differenced dynamics and the $I(0)$ stationary nature of uncertainty.
+
+At longer horizons ($h \ge 12$), the trajectories diverge. In the stationary ADL, where industrial production contains a strict unit root without level feedback, the output level stabilizes permanently at `r round(df_lvl$estimate[37], 3)`%. By comparison, the closed-loop ECM and levels ADL exhibit glacial decay toward baseline (roughly 0.2% per month), making their trajectories appear nearly horizontal across the 36-month window. Given the absence of verified cointegration and an unrestricted adjustment factor near zero ($\hat{\alpha}(1) = `r round(alpha1_lvl, 4)`$), this gradual drift reflects unrestricted level parameterization alongside non-i.i.d. residual dispersion across crisis episodes.
+
+```{r compare-irfs-table}
+hs <- c(0, 1, 2, 6, 12, 24, 36)
+comp_tab <- data.frame(
+  Horizon = hs,
+  Stat_Growth = df_g$estimate[hs + 1],
+  Stat_Lvl    = df_lvl$estimate[hs + 1],
+  ECM_Lvl_CL  = ip_ecm_cl[hs + 1] / 12,
+  ECM_Lvl_Ex  = cumsum(irf_ecm_exog)[hs + 1] / 12,
+  Levels_ADL  = lvl_df$estimate[hs + 1]
+)
+knitr::kable(
+  comp_tab,
+  digits = 3,
+  col.names = c(
+    "h", "Stat. Growth (pp)", "Stat. Lvl (%)",
+    "ECM Lvl Closed (%)", "ECM Lvl Fixed (%)", "Levels ADL (%)"
+  ),
+  caption = "Comparison of Dynamic Responses to a +1 SD Uncertainty Shock"
+)
+```
+
+Table 13 quantifies the cumulative percentage changes across key horizons. For a transitory shock, the growth effect dies out, leaving a permanent `-0.202%` level loss in the stationary ADL (where the unit root is imposed) versus an ultra-slow, century-long decay back to `0%` in the unrestricted levels ADL (`-0.173%` at $h = 36$, driven by $\hat{\alpha}(1) = `r round(alpha1_lvl, 4)`$). For a **permanent** `+1 SD` increase in `unc`, the two models diverge sharply in the long run: in the stationary ADL (2.1), annual IP growth falls permanently by `r abs(round(lr_stat_tab$OneSD_Effect[1], 2))` percentage points so the **level of `IP` diverges continuously to $-\infty$**, whereas in the levels ADL (2.3), growth eventually returns to zero and the **level of `IP` converges asymptotically to the implied long-run coefficient of `r round(lr_unc_pct, 2)`%** (reaching `r round(perm_lvl_lvl[37], 2)`% at $h = 36$), an uninformative $0/0$ artifact given the absence of cointegration.
+
+# Econometric Validity, Limitations and Extensions (Part 2.5)
+
+Drawing directly on our diagnostic suite and the inferential conditions of Sims, Stock & Watson (1990) and Pesaran, Shin & Smith (2001), we evaluate the scope and limits of single-equation inference on these data:
+
+1. **Standard vs Nonstandard Inference Across Specifications:**
+   - *Valid Conventional Inference:* Coefficients on **stationary regressors and first differences** ($\Delta IP_{t-j}$, $\text{unc}$, $\Delta \text{unrate}$, $\Delta r$), finite-horizon dynamic IRFs on stationary $g_t$, and the permanent growth multiplier of `unc` in the stationary ADL (2.1) are consistent and asymptotically normal (using White HC1 standard errors to account for heteroskedasticity, Breusch-Pagan $p < 10^{-9}$, after eliminating serial correlation so lagged $g_{t-j}$ remains consistent). Under Sims-Stock-Watson (1990), individual zero restrictions on stationary differences or lags rewriteable into stationary $I(0)$ combinations inside the levels ADL also follow standard asymptotics.
+   - *Invalid / Nonstandard Inference:* Consistent with our non-cointegration verdict across Sections 2.2 and 2.3, in the **static regression** (`IP ~ fedfunds`) **both OLS slope consistency and conventional standard errors fail** (spurious regression: $\hat{\beta}$ converges to a random variable and $t$-stats diverge). In the **two-step ECM and UECM**, testing $H_0: \alpha = 0$ requires non-standard Ericsson-MacKinnon or PSS bounds distributions. Finally, in the **unrestricted levels ADL (2.3)** without cointegration, implied long-run level coefficients and long-horizon permanent IRFs suffer from $0/0$ near-unit-root division instability with invalid Delta-method standard errors, and residual bootstrap bands for the levels IRF are asymptotically invalid.
+2. **Weak Exogeneity Violation & Contemporaneous Endogeneity:** Single-equation ECM/ADL long-run and causal IRF inference assumes regressors are weakly exogenous for the long-run parameters and uncorrelated with current structural industrial shocks. In US monthly macro data, `unc` jumps endogenously during output contractions, `unrate` moves jointly with `indpro` via Okun's law, and the Federal Reserve cuts `fedfunds` aggressively in response to falling industrial production. Under cointegration, OLS point consistency survives error-correction feedback from $y$ to $x$, yet weak-exogeneity failure invalidates single-equation inference and renders single-equation IRFs reduced-form conditional projections.
+3. **Structural Breaks & Regime Shifts:** Recursive CUSUM signals significant parameter/variance instability across `1961--2025` ($p = `r round(sc_rec_full$p.value, 4)`$) driven by the post-1984 Great Moderation and extreme crisis episodes (2008--2009, 2020 COVID-19). While impulse dummies isolate COVID-19 mean outliers, linear constant-parameter ARDL models blend distinct volatility and monetary policy regimes.
+4. **Recommended Econometric Extensions:**
+   - **Multivariate VECM / Johansen System:** Estimate a joint VAR/VECM over genuine $I(1)$ macro blocks (e.g., adding inflation, real wages, or long-term yields) and test cointegration rank directly via Johansen trace/eigenvalue tests without imposing weak exogeneity or a single normalized equation.
+   - **Structural VAR (SVAR) with Identification:** Identify structural macroeconomic uncertainty shocks using Cholesky ordering, external high-frequency/narrative uncertainty instruments (SVAR-IV), or sign restrictions to trace general-equilibrium feedback across output, unemployment, and policy rates.
+   - **Time-Varying Volatility:** Incorporate Stochastic Volatility or GARCH-in-mean / regime-switching VAR dynamics to handle pre/post-1985 variance shifts and deliver accurate bootstrap confidence bands.
+
+# References {-}
+
+- **Bloom, N.** (2009). The impact of uncertainty shocks. *Econometrica*, 77(3), 623--685.
+- **Breusch, T. S.** (1978). Testing for autocorrelation in dynamic linear models. *Australian Economic Papers*, 17(31), 334--355.
+- **Breusch, T. S., & Pagan, A. R.** (1979). A simple test for heteroscedasticity and random coefficient variation. *Econometrica*, 47(5), 1287--1294.
+- **Brown, R. L., Durbin, J., & Evans, J. M.** (1975). Techniques for testing the constancy of regression relationships over time. *Journal of the Royal Statistical Society: Series B (Methodological)*, 37(2), 149--163.
+- **Dickey, D. A., & Fuller, W. A.** (1979). Distribution of the estimators for autoregressive time series with a unit root. *Journal of the American Statistical Association*, 74(366a), 427--431.
+- **Dickey, D. A., & Fuller, W. A.** (1981). Likelihood ratio statistics for autoregressive time series with a unit root. *Econometrica*, 49(4), 1057--1072.
+- **Engle, R. F., & Granger, C. W. J.** (1987). Co-integration and error correction: Representation, estimation, and testing. *Econometrica*, 55(2), 251--276.
+- **Ericsson, N. R., & MacKinnon, J. G.** (2002). Distributions of error correction tests for cointegration. *The Econometrics Journal*, 5(2), 285--318.
+- **Godfrey, L. G.** (1978). Testing against general autoregressive and moving average error models when the regressors include lagged dependent variables. *Econometrica*, 46(6), 1293--1301.
+- **Johansen, S.** (1988). Statistical analysis of cointegration vectors. *Journal of Economic Dynamics and Control*, 12(2--3), 231--254.
+- **Johansen, S.** (1991). Estimation and hypothesis testing of cointegration vectors in Gaussian vector autoregressive models. *Econometrica*, 59(6), 1551--1580.
+- **Jurado, K., Ludvigson, S. C., & Ng, S.** (2015). Measuring uncertainty. *American Economic Review*, 105(3), 1177--1216.
+- **Kwiatkowski, D., Phillips, P. C. B., Schmidt, P., & Shin, Y.** (1992). Testing the null hypothesis of stationarity against the alternative of a unit root: How sure are we that economic time series have a unit root? *Journal of Econometrics*, 54(1--3), 159--178.
+- **Ljung, G. M., & Box, G. E. P.** (1978). On a measure of lack of fit in time series models. *Biometrika*, 65(2), 297--303.
+- **MacKinnon, J. G.** (2010). Critical values for cointegration tests. *Queen's Economics Department Working Paper No. 1227*, Queen's University.
+- **MacKinnon, J. G., & White, H.** (1985). Some heteroskedasticity-consistent covariance matrix estimators with improved finite sample properties. *Journal of Econometrics*, 29(3), 305--325.
+- **Pesaran, M. H., Shin, Y., & Smith, R. J.** (2001). Bounds testing approaches to the analysis of level relationships. *Journal of Applied Econometrics*, 16(3), 289--326.
+- **Phillips, P. C. B., & Perron, P.** (1988). Testing for a unit root in time series regression. *Biometrika*, 75(2), 335--346.
+- **Sims, C. A., Stock, J. H., & Watson, M. W.** (1990). Inference in linear time series models with some unit roots. *Econometrica*, 58(1), 113--144.

@@ -1,0 +1,661 @@
+---
+title: "Macroeconomic Uncertainty Shocks: Part 1 (ARMA Modeling & Unit Root Testing)"
+subtitle: "Applied Time Series Analysis & Financial Econometrics"
+author: "Group 12"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+  html_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 8.5,
+  fig.height = 4.4,
+  out.width = "86%"
+)
+
+# Set to FALSE to produce the code-and-output exam version without narrative blocks
+show_interpretation <- TRUE
+
+pkgs <- c("stargazer", "urca", "lmtest")
+to_install <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(to_install)) install.packages(to_install)
+
+suppressPackageStartupMessages({
+  library(stargazer)
+  library(urca)
+  library(lmtest)
+})
+
+lag <- stats::lag
+
+if (!file.exists("TimeSeriesFunctions.R")) {
+  stop("TimeSeriesFunctions.R must be in the working directory.")
+}
+source("TimeSeriesFunctions.R")
+```
+
+```{r helpers, include=FALSE}
+draw_acf_or_pacf <- function(fun, x, main, max_lag = 24) {
+  obj <- fun(as.numeric(x), lag.max = max_lag, plot = FALSE)
+  plot(obj, main = main, ylab = "Correlation", xlab = "Lag (months)",
+       lwd = 2.8, col = "#0072B2", ci.col = "grey30", bty = "l")
+}
+
+plot_acf_pacf <- function(x, max_lag = 24) {
+  par(mfrow = c(1, 2), mar = c(4, 3.8, 2.8, 0.8), las = 1,
+      mgp = c(2.4, 0.7, 0), tcl = -0.3, font.main = 1)
+  draw_acf_or_pacf(acf,  x, "Sample ACF",  max_lag = max_lag)
+  draw_acf_or_pacf(pacf, x, "Sample PACF", max_lag = max_lag)
+  par(mfrow = c(1, 1))
+}
+
+plot_ts_panel <- function(x, ylab = "", hlines = NULL, main = "") {
+  plot(x, ylab = ylab, xlab = "Time", lwd = 1.6, bty = "l", col = "#00205B", main = main)
+  grid(col = "grey88", lty = "dotted")
+  if (!is.null(hlines)) abline(h = hlines, col = "firebrick", lty = 2, lwd = 1.1)
+}
+
+fit_arma <- function(y, p, q, xreg = NULL) {
+  arima(y, order = c(p, 0, q), include.mean = TRUE, method = "CSS-ML", xreg = xreg)
+}
+
+# Subtracting the model-specific intercept isolates the pure dynamic response to a unit shock
+centered_irf_arma <- function(model, horizon = 24) {
+  raw_irf <- compute_irf_arma(model, length = horizon + 5)
+  mu_hat  <- if ("intercept" %in% names(coef(model))) unname(coef(model)["intercept"]) else 0
+  window(raw_irf - mu_hat, start = 0, end = horizon)
+}
+
+compute_lr <- function(m_restricted, m_unrestricted) {
+  stat <- 2 * (as.numeric(logLik(m_unrestricted)) - as.numeric(logLik(m_restricted)))
+  df   <- length(coef(m_unrestricted)) - length(coef(m_restricted))
+  pval <- pchisq(stat, df = df, lower.tail = FALSE)
+  c(LR_stat = stat, df = df, p_value = pval)
+}
+```
+
+# Data and Visual Inspection
+
+```{r load-data}
+data_raw <- read.csv("Data.csv", header = TRUE)
+
+# Scaling log industrial production by 1200 places levels and annualized monthly growth (%) on a commensurate scale
+ip_raw <- ts(data_raw$indpro, start = c(1960, 7), frequency = 12)
+IP     <- 1200 * log(ip_raw)
+g      <- diff(IP)
+
+# Reduced estimation window for Box-Jenkins ARMA modeling (1985:01 to 2015:12)
+g_arma <- window(g, start = c(1985, 1), end = c(2015, 12))
+
+# Descriptive moments across historical regimes to inspect mean and variance constancy
+g_pre2000  <- window(g, start = c(1960, 8), end = c(2000, 6))
+g_post2000 <- window(g, start = c(2000, 7), end = c(2025, 12))
+
+desc_q1 <- data.frame(
+  Period = c("Full Sample (1960:08 to 2025:12)",
+             "Pre-2000 Expansion (1960:08 to 2000:06)",
+             "Post-2000 Regime (2000:07 to 2025:12)",
+             "ARMA Window (1985:01 to 2015:12)"),
+  Obs  = format(c(length(g), length(g_pre2000), length(g_post2000), length(g_arma)), big.mark = ",", trim = TRUE),
+  Mean = c(mean(g), mean(g_pre2000), mean(g_post2000), mean(g_arma)),
+  SD   = c(sd(g), sd(g_pre2000), sd(g_post2000), sd(g_arma)),
+  Min  = c(min(g), min(g_pre2000), min(g_post2000), min(g_arma)),
+  Max  = c(max(g), max(g_pre2000), max(g_post2000), max(g_arma))
+)
+```
+
+## Question 1: Visual Inspection of Levels and Growth Rates
+
+```{r q1-plots, fig.width=9.0, fig.height=4.2, out.width="88%", fig.cap="Scaled Log Industrial Production Level and Annualized Monthly Growth Rate (1960:07 to 2025:12)"}
+par(mfrow = c(1, 2), mar = c(3.8, 3.8, 2.6, 0.8))
+plot_ts_panel(IP, ylab = "1200 ln(INDPRO)", main = expression(paste("Level: ", IP[t] == 1200 * ln(INDPRO[t]))))
+plot_ts_panel(g, ylab = "Annualized %", hlines = c(0, mean(g)), main = expression(paste("Growth Rate: ", g[t] == Delta * IP[t])))
+par(mfrow = c(1, 1))
+
+knitr::kable(desc_q1, digits = 2, caption = "Summary Moments of Annualized Industrial Production Growth Across Sub-Samples")
+```
+
+```{r q1-text, echo=FALSE, results='asis', eval=show_interpretation}
+cat(sprintf(
+"Visual inspection of Figure 1 provides clear reasons to doubt covariance stationarity for $IP_t$ and highlights regime heterogeneity in $g_t$:
+
+- **Level trajectory ($IP_t$):** The scaled log level climbs from %.1f in 1960:07 to %.1f in 2025:12, violating a constant unconditional mean. Moreover, the upward slope visibly flattens after 2000: rapid industrial expansion between 1960 and 2000 gives way to near-stagnation following the 2008 recession. A time plot alone cannot distinguish a trend-stationary process (with a possible slope break) from a random walk with drift; separating deterministic from stochastic trends requires formal unit root testing in Question 9.
+- **Mean constancy of growth ($g_t$):** Although $g_t$ reverts rapidly around a full-sample average of %.2f annualized percentage points, its mean shifts downward across decades, falling from %.2f points during 1960:08 to 2000:06 to %.2f points during 2000:07 to 2025:12.
+- **Variance clustering and outliers ($g_t$):** Volatility changes substantially across regimes. Relative calm during the Great Moderation (1985 to 2007) contrasts with deep contractionary spikes during the 1974 to 1975 recession, the 2008 to 2009 financial crisis (minimum %.2f points), and the April 2020 pandemic lockdown (%.2f points followed by a %.2f point rebound).\n",
+IP[1], IP[length(IP)], mean(g), mean(g_pre2000), mean(g_post2000), min(g_arma), min(g), max(g)))
+```
+
+## Question 2: Sample ACF and PACF for $g_t$ (1985:01 to 2015:12)
+
+```{r q2-acf-pacf, fig.width=9.0, fig.height=4.1, out.width="88%", fig.cap="Sample ACF and PACF of Industrial Production Growth (1985:01 to 2015:12)"}
+plot_acf_pacf(g_arma, max_lag = 24)
+
+acf_g_vals  <- as.numeric(acf(as.numeric(g_arma), lag.max = 8, plot = FALSE)$acf)[-1]
+pacf_g_vals <- as.numeric(pacf(as.numeric(g_arma), lag.max = 8, plot = FALSE)$acf)
+ci_band_q2  <- 1.96 / sqrt(length(g_arma))
+```
+
+```{r q2-text, echo=FALSE, results='asis', eval=show_interpretation}
+cat(sprintf(
+"Over the 1985:01 to 2015:12 estimation window ($T = %d$, approximate 0.95 confidence bounds $\\pm %.3f$), the correlogram in Figure 2 exhibits two consistent patterns:
+
+- **Sample ACF:** Autocorrelations remain positive and decay gradually across lags 1 through 9 ($\\hat{\\rho}_1 = %.3f$, $\\hat{\\rho}_2 = %.3f$, $\\hat{\\rho}_3 = %.3f$, $\\hat{\\rho}_4 = %.3f$) without an abrupt cutoff at a low lag, which rules out low-order pure moving-average specifications such as MA(1) or MA(2).
+- **Sample PACF:** Partial autocorrelations display positive spikes at lags 1 through 4 ($\\hat{\\alpha}_{11} = %.3f$, $\\hat{\\alpha}_{22} = %.3f$, $\\hat{\\alpha}_{33} = %.3f$, $\\hat{\\alpha}_{44} = %.3f$) and remain inside the confidence bounds from lag 5 onward ($\\hat{\\alpha}_{55} = %.3f$).
+- **Candidate ARMA orders:** Reading the PACF as cutting off after lag 4 while the ACF tails off points directly to a pure **AR(4)** model. Because both the ACF and PACF can also be read as tailing off after the initial lags, parsimonious mixed specifications such as **ARMA(1,1)**, **ARMA(1,2)**, **ARMA(1,3)**, and **ARMA(2,2)** can approximate the same persistence with fewer parameters and should enter the candidate set.\n",
+length(g_arma), ci_band_q2,
+acf_g_vals[1], acf_g_vals[2], acf_g_vals[3], acf_g_vals[4],
+pacf_g_vals[1], pacf_g_vals[2], pacf_g_vals[3], pacf_g_vals[4], pacf_g_vals[5]))
+```
+
+# ARMA Model Selection
+
+## Question 3: Estimation, Information Criteria, and Nested Overfitting Tests
+
+```{r q3-ic-tables}
+# Search over P = 6, Q = 6 on the common T = 372 sample so winners never sit on the grid edge
+aic_mat <- aic_table(g_arma, P = 6, Q = 6)
+bic_mat <- bic_table(g_arma, P = 6, Q = 6)
+
+knitr::kable(round(aic_mat, 2), caption = "Gaussian ML AIC Grid Across ARMA(p, q) Orders (p, q = 0..6)")
+knitr::kable(round(bic_mat, 2), caption = "Gaussian ML BIC Grid Across ARMA(p, q) Orders (p, q = 0..6)")
+
+opt_aic <- opt_from_ic(aic_mat)
+opt_bic <- opt_from_ic(bic_mat)
+
+# Candidate specifications and single-component overfitting extensions
+m_arma12 <- fit_arma(g_arma, 1, 2)
+m_arma13 <- fit_arma(g_arma, 1, 3)
+m_arma14 <- fit_arma(g_arma, 1, 4)
+m_arma22 <- fit_arma(g_arma, 2, 2)
+m_arma32 <- fit_arma(g_arma, 3, 2)
+m_arma23 <- fit_arma(g_arma, 2, 3)
+m_arma33 <- fit_arma(g_arma, 3, 3)
+m_ar4    <- fit_arma(g_arma, 4, 0)
+m_ar5    <- fit_arma(g_arma, 5, 0)
+m_arma41 <- fit_arma(g_arma, 4, 1)
+
+# Overfit one component at a time (either extra AR terms or extra MA terms) to avoid unidentified common roots
+lr_12_13 <- compute_lr(m_arma12, m_arma13)
+lr_12_14 <- compute_lr(m_arma12, m_arma14)
+lr_12_22 <- compute_lr(m_arma12, m_arma22)
+lr_12_32 <- compute_lr(m_arma12, m_arma32)
+lr_13_14 <- compute_lr(m_arma13, m_arma14)
+lr_13_23 <- compute_lr(m_arma13, m_arma23)
+lr_13_33 <- compute_lr(m_arma13, m_arma33)
+lr_40_50 <- compute_lr(m_ar4,    m_ar5)
+lr_40_41 <- compute_lr(m_ar4,    m_arma41)
+
+lr_rows <- list(lr_12_13, lr_12_14, lr_12_22, lr_12_32, lr_13_14, lr_13_23, lr_13_33, lr_40_50, lr_40_41)
+lr_df <- data.frame(
+  Comparison = c(
+    "ARMA(1,2) vs ARMA(1,3) [+1 MA]",
+    "ARMA(1,2) vs ARMA(1,4) [+2 MA]",
+    "ARMA(1,2) vs ARMA(2,2) [+1 AR]",
+    "ARMA(1,2) vs ARMA(3,2) [+2 AR]",
+    "ARMA(1,3) vs ARMA(1,4) [+1 MA]",
+    "ARMA(1,3) vs ARMA(2,3) [+1 AR]",
+    "ARMA(1,3) vs ARMA(3,3) [+2 AR]",
+    "AR(4) vs AR(5) [+1 AR]",
+    "AR(4) vs ARMA(4,1) [+1 MA]"
+  ),
+  Null_H0 = c(
+    "theta_3 = 0",
+    "theta_3 = theta_4 = 0",
+    "phi_2 = 0",
+    "phi_2 = phi_3 = 0",
+    "theta_4 = 0",
+    "phi_2 = 0",
+    "phi_2 = phi_3 = 0",
+    "phi_5 = 0",
+    "theta_1 = 0"
+  ),
+  LR_Stat = sapply(lr_rows, `[[`, "LR_stat"),
+  df      = as.integer(sapply(lr_rows, `[[`, "df")),
+  p_value = sapply(lr_rows, `[[`, "p_value"),
+  Decision_5pct = ifelse(sapply(lr_rows, `[[`, "p_value") < 0.05, "Reject H0", "Do not reject H0")
+)
+knitr::kable(lr_df, digits = 4, caption = "Nested Likelihood Ratio Overfitting Tests (One Component at a Time)")
+```
+
+```{r q3-text, echo=FALSE, results='asis', eval=show_interpretation}
+cat(sprintf(
+"Evaluating the $6 \\times 6$ information-criteria grids on the fixed sample of $T = %d$ observations establishes four key results:
+
+- **Interior grid optima:** Expanding the search grid to $P = 6, Q = 6$ verifies that every competitive specification lies strictly inside the interior of the grid. **BIC** selects **ARMA(%d,%d)** (BIC $= %.2f$, AIC $= %.2f$), whereas **AIC** selects **ARMA(%d,%d)** (AIC $= %.2f$, BIC $= %.2f$), followed immediately by **AR(4)** (AIC $= %.2f$, BIC $= %.2f$, matching the PACF cutoff in Question 2) and **ARMA(1,3)** (AIC $= %.2f$, BIC $= %.2f$).
+- **Why AIC and BIC diverge:** BIC penalizes each additional parameter by $\\ln(T) = \\ln(%d) = %.2f$ versus $2$ in AIC. Because BIC is consistent for finite-order processes while AIC tends to overparameterize in moderate samples, we treat BIC-selected **ARMA(1,2)** as our initial baseline and subject it to diagnostic and nested hypothesis checks.
+- **Why overfitting tests add AR or MA terms separately:** Adding extra AR and MA terms simultaneously introduces unidentified common roots (pole-zero cancellation) under the null hypothesis, which invalidates the asymptotic $\\chi^2$ distribution of Likelihood Ratio and Wald statistics. We therefore test AR-only and MA-only extensions separately with degrees of freedom equal to the number of added parameters.
+- **Comparison against every model beating our preferred specification on AIC or BIC:**
+  1. Starting from BIC winner **ARMA(1,2)**, adding one MA lag to form **ARMA(1,3)** rejects $H_0: \\theta_3 = 0$ ($\\text{LR} = %.4f, df = 1, p = %.4f$), whereas adding one AR lag (**ARMA(2,2)**, $p = %.4f$) or two AR lags (**ARMA(3,2)**, $p = %.4f$) is not rejected at the 0.05 significance level. Thus **ARMA(1,3)** dominates **ARMA(1,2)** by capturing significant third-month shock persistence.
+  2. Overfitting **ARMA(1,3)** itself fails to reject $H_0$ in either direction: adding $\\theta_4$ (**ARMA(1,4)**) gives $p = %.4f$, adding $\\phi_2$ (**ARMA(2,3)**) gives $p = %.4f$, and adding $(\\phi_2, \\phi_3)$ to reach AIC winner **ARMA(3,3)** yields $\\text{LR} = %.4f$ ($df = 2, p = %.4f$), showing that the extra 2 parameters in **ARMA(3,3)** are jointly insignificant.
+  3. **AR(4)** shares the exact parameter count ($p + q = 4$) of **ARMA(1,3)** and edges it by %.2f AIC points and %.2f BIC points (BIC $= %.2f$ versus $%.2f$), whereas **ARMA(1,3)** directly nests the BIC winner **ARMA(1,2)**. Both **ARMA(1,3)** and **AR(4)** pass overfitting checks ($p > %.2f$), so we carry **ARMA(1,2)**, **ARMA(1,3)**, **AR(4)**, and **ARMA(3,3)** forward into the dynamic and forecasting comparisons.\n",
+length(g_arma),
+opt_bic$p, opt_bic$q, bic_mat[2, 3], aic_mat[2, 3],
+opt_aic$p, opt_aic$q, aic_mat[4, 4], bic_mat[4, 4],
+aic_mat[5, 1], bic_mat[5, 1], aic_mat[2, 4], bic_mat[2, 4],
+length(g_arma), log(length(g_arma)),
+lr_12_13["LR_stat"], lr_12_13["p_value"], lr_12_22["p_value"], lr_12_32["p_value"],
+lr_13_14["p_value"], lr_13_23["p_value"], lr_13_33["LR_stat"], lr_13_33["p_value"],
+aic_mat[2, 4] - aic_mat[5, 1], bic_mat[2, 4] - bic_mat[5, 1],
+bic_mat[5, 1], bic_mat[2, 4],
+min(lr_40_50["p_value"], lr_40_41["p_value"])))
+```
+
+# Dynamic Analysis
+
+## Question 4: Impulse Response Functions Across Candidate Models
+
+```{r q4-irf, fig.width=8.2, fig.height=4.3, out.width="84%", fig.cap="Mean-Centered Impulse Response Functions of Growth Across Candidate ARMA Models"}
+irf_12 <- centered_irf_arma(m_arma12, horizon = 24)
+irf_13 <- centered_irf_arma(m_arma13, horizon = 24)
+irf_40 <- centered_irf_arma(m_ar4,    horizon = 24)
+irf_33 <- centered_irf_arma(m_arma33, horizon = 24)
+
+par(mar = c(4, 4, 2.5, 1))
+plot(irf_12, type = "l", col = "#0072B2", lwd = 2.2, lty = 1, bty = "l",
+     ylab = "Response of g_t (annualized pp, demeaned)", xlab = "Horizon h (months)",
+     ylim = range(irf_12, irf_13, irf_40, irf_33),
+     main = "Demeaned Impulse Responses to a Unit Innovation")
+grid(col = "grey88", lty = "dotted")
+lines(irf_13, col = "#00205B", lwd = 2.4, lty = 4)
+lines(irf_40, col = "#D97706", lwd = 2.2, lty = 3)
+lines(irf_33, col = "#BE123C", lwd = 2.0, lty = 2)
+abline(h = 0, col = "grey40", lty = 2)
+legend("topright", bty = "n",
+       legend = c("ARMA(1,2) [BIC]", "ARMA(1,3) [BIC + 1 MA]", "AR(4) [PACF]", "ARMA(3,3) [AIC]"),
+       col = c("#0072B2", "#00205B", "#D97706", "#BE123C"),
+       lty = c(1, 4, 3, 2), lwd = 2.2)
+```
+
+```{r q4-text, echo=FALSE, results='asis', eval=show_interpretation}
+cat(sprintf(
+"After subtracting each specification's estimated unconditional mean so that all trajectories measure pure deviations from baseline growth, Figure 3 highlights both common short-run transmission and medium-horizon divergence:
+
+- **Short-run alignment ($h = 0$ to $h = 2$):** Every model delivers the unit impact at $h = 0$, drops sharply to nearly zero at $h = 1$ (between %.3f and %.3f points), and rebounds to roughly %.3f to %.3f points at $h = 2$.
+- **Medium-horizon divergence ($h = 3$ to $h = 12$):** **ARMA(1,2)** decays geometrically from $h = 2$ onward ($\\psi_3 = %.3f$). **ARMA(1,3)** and **AR(4)** retain a stronger positive response at $h = 3$ ($\\psi_3 = %.3f$ and $%.3f$) before converging smoothly toward zero by month 12. By contrast, **ARMA(3,3)** generates dampened cyclical ripples with a pronounced local trough near zero around months 6 to 8 (minimum $+%.3f$ versus $+%.3f$ for **ARMA(1,3)** at $h = 6$) followed by a secondary bounce near month 9.
+- **Model discrimination:** Because **ARMA(1,3)** and **AR(4)** trace virtually indistinguishable economic propagation paths without the artificial oscillations of **ARMA(3,3)**, the IRF comparison argues against **ARMA(3,3)** while leaving the choice among parsimonious candidates to formal residual diagnostics (Question 5) and out-of-sample forecasting (Question 7).\n",
+min(irf_12[2], irf_13[2], irf_40[2], irf_33[2]),
+max(irf_12[2], irf_13[2], irf_40[2], irf_33[2]),
+min(irf_12[3], irf_13[3], irf_40[3], irf_33[3]),
+max(irf_12[3], irf_13[3], irf_40[3], irf_33[3]),
+irf_12[4], irf_13[4], irf_40[4], irf_33[7], irf_13[7]))
+```
+
+# Residual Diagnostics and Parameter Stability
+
+## Question 5: Residual Correlograms and Ljung-Box Diagnostics
+
+```{r q5-diagnostics, fig.width=9.0, fig.height=4.1, out.width="88%", fig.cap="Residual ACF and PACF for the Adjusted Preferred ARMA(1,3) Specification"}
+# Pre-specified short (m = 6) and long (m = 12) diagnostic horizons with df = m - p - q
+lb_12 <- LjungBox(m_arma12, nlag = 12, fitdf = 1 + 2)
+lb_13 <- LjungBox(m_arma13, nlag = 12, fitdf = 1 + 3)
+lb_40 <- LjungBox(m_ar4,    nlag = 12, fitdf = 4 + 0)
+
+plot_acf_pacf(residuals(m_arma13), max_lag = 24)
+
+lb_tab_q5 <- data.frame(
+  Lag      = 4:12,
+  Q_12     = lb_12$`Ljung-Box`[4:12],
+  df_12    = (4:12) - 3L,
+  p_12     = lb_12$`p-value`[4:12],
+  Q_13     = lb_13$`Ljung-Box`[4:12],
+  df_13    = ifelse((4:12) > 4L, (4:12) - 4L, NA_integer_),
+  p_13     = lb_13$`p-value`[4:12]
+)
+knitr::kable(lb_tab_q5, digits = 4,
+             col.names = c("Lag m", "Q [ARMA(1,2)]", "df", "p [ARMA(1,2)]", "Q [ARMA(1,3)]", "df", "p [ARMA(1,3)]"),
+             caption = "Ljung-Box Portmanteau Diagnostics Using df = m - p - q")
+```
+
+```{r q5-text, echo=FALSE, results='asis', eval=show_interpretation}
+cat(sprintf(
+"Evaluating residual serial correlation with degrees of freedom $df = m - p - q$ at pre-selected short ($m = 6$) and long ($m = 12$) horizons alongside the full correlogram reveals why model adjustment is mandatory:
+
+- **Rejection on BIC baseline ARMA(1,2):** Although $m = 6$ ($p = %.4f$) and $m = 12$ ($p = %.4f$) sit above 0.05, inspecting shorter valid lags uncovers statistically significant autocorrelation at $m = 4$ ($Q = %.4f, df = 1, p = %.4f$) and $m = 5$ ($Q = %.4f, df = 2, p = %.4f$).
+- **Econometric consequences of autocorrelated errors:** In an AR or ARMA model, lagged growth regressors $g_{t-j}$ embed past innovations $\\varepsilon_{t-j}$. When the error term is serially correlated, $\\varepsilon_t$ correlates contemporaneously with $g_{t-j}$, violating weak exogeneity and rendering **parameter estimates inconsistent** (an asymptotic bias that additional observations never cure), while simultaneously invalidating standard errors and making multi-step forecasts suboptimal.
+- **Model adjustment to ARMA(1,3):** Extending the moving-average polynomial by one lag absorbs the fourth-lag correlation completely. For **ARMA(1,3)**, all residual ACF and PACF bars in Figure 4 lie inside the 0.95 confidence bands, and the Ljung-Box test yields $Q(6) = %.4f$ ($df = 2, p = %.4f$) at the short horizon and $Q(12) = %.4f$ ($df = 8, p = %.4f$) at the long horizon (minimum $p$-value across all lags is $%.4f$, with **AR(4)** similarly clean at $p_6 = %.4f, p_{12} = %.4f$). Consequently, there is **no evidence against white noise** at the tested lags for **ARMA(1,3)**, which we retain as our preferred parsimonious specification.\n",
+lb_12$`p-value`[6], lb_12$`p-value`[12],
+lb_12$`Ljung-Box`[4], lb_12$`p-value`[4], lb_12$`Ljung-Box`[5], lb_12$`p-value`[5],
+lb_13$`Ljung-Box`[6], lb_13$`p-value`[6], lb_13$`Ljung-Box`[12], lb_13$`p-value`[12],
+min(lb_13$`p-value`, na.rm = TRUE), lb_40$`p-value`[6], lb_40$`p-value`[12]))
+```
+
+## Question 6: Parameter Stability and Sub-Period Comparison (CUSUM)
+
+```{r q6-cusum, fig.width=7.8, fig.height=4.0, out.width="82%", fig.cap="CUSUM of Demeaned Residuals for Preferred ARMA(1,3) Over 1985:01 to 2015:12"}
+res_13   <- residuals(m_arma13) - mean(residuals(m_arma13))
+cs_13    <- ts(cumsum(res_13) / (sqrt(length(res_13)) * sqrt(m_arma13$sigma2)),
+               start = c(1985, 1), frequency = 12)
+pk_idx   <- which.max(abs(cs_13))
+pk_time  <- time(cs_13)[pk_idx]
+pk_year  <- floor(pk_time + 1e-6)
+pk_month <- round((pk_time - pk_year) * 12) + 1L
+
+par(mar = c(3.8, 3.8, 2.4, 0.8))
+plot(cs_13, type = "l", lwd = 2, col = "#00205B", ylab = "Scaled Cumulative Sum", xlab = "Time",
+     bty = "l", ylim = c(-1.55, 1.55), main = "CUSUM Stability Diagnostic: ARMA(1,3)")
+grid(col = "grey88", lty = "dotted")
+abline(h = c(-1.36, 1.36), col = "#BE123C", lty = 2, lwd = 1.5)
+abline(h = 0, col = "grey30", lwd = 1.1)
+abline(v = pk_time, col = "#D97706", lty = 3, lwd = 1.4)
+
+# Split the 1985-2015 sample at the CUSUM hump peak (~2000:06) to inspect mean vs dynamic shifts
+g_sub1 <- window(g_arma, start = c(1985, 1), end = c(2000, 6))
+g_sub2 <- window(g_arma, start = c(2000, 7), end = c(2015, 12))
+m_sub1 <- fit_arma(g_sub1, 1, 3)
+m_sub2 <- fit_arma(g_sub2, 1, 3)
+
+sub_comp <- data.frame(
+  Window    = c("Full Window (1985:01 to 2015:12)",
+                "First Half (1985:01 to 2000:06)",
+                "Second Half (2000:07 to 2015:12)"),
+  Intercept = c(coef(m_arma13)["intercept"], coef(m_sub1)["intercept"], coef(m_sub2)["intercept"]),
+  phi_1     = c(coef(m_arma13)["ar1"],       coef(m_sub1)["ar1"],       coef(m_sub2)["ar1"]),
+  theta_1   = c(coef(m_arma13)["ma1"],       coef(m_sub1)["ma1"],       coef(m_sub2)["ma1"]),
+  theta_2   = c(coef(m_arma13)["ma2"],       coef(m_sub1)["ma2"],       coef(m_sub2)["ma2"]),
+  theta_3   = c(coef(m_arma13)["ma3"],       coef(m_sub1)["ma3"],       coef(m_sub2)["ma3"]),
+  Sigma     = sqrt(c(m_arma13$sigma2,        m_sub1$sigma2,             m_sub2$sigma2))
+)
+knitr::kable(sub_comp, digits = 3, caption = "Sub-Period Parameter Comparison for ARMA(1,3) Split Around 2000")
+```
+
+```{r q6-text, echo=FALSE, results='asis', eval=show_interpretation}
+cat(sprintf(
+"Reading both the critical boundaries and the trajectory shape in Figure 5 provides a nuanced diagnosis of stability:
+
+- **Boundaries vs hump shape:** The CUSUM path stays within $[%.2f, %.2f]$, never crossing the 0.05 asymptotic bounds at $\\pm 1.36$. Staying inside the bounds does not prove parameter constancy: because the CUSUM accumulates demeaned residuals, it primarily targets shifts in the unconditional mean and can miss moderate mean changes or shifts in ARMA dynamics. Crucially, the curve climbs steadily from 1991 to a pronounced **hump peak of $+%.2f$ in %d:%02d**, then drifts downward with a steep drop during the 2008 to 2009 crisis. Positive residuals before 2000 and negative residuals afterward indicate that a single full-window mean underpredicts growth in the 1990s and overpredicts growth after 2000.
+- **Sub-period estimation (Table 6):** Splitting the sample in mid-2000 reveals a substantial drop in estimated mean growth from $%.2f$ annualized points in 1985:01 to 2000:06 to $%.2f$ points in 2000:07 to 2015:12, accompanied by higher shock volatility ($\\hat{\\sigma}$ rising from $%.2f$ to $%.2f$). Although $\\hat{\\phi}_1$ rises from $%.2f$ to $%.2f$, it is largely offset by $\\hat{\\theta}_1$ shifting from $%.2f$ to $%.2f$ (near-canceling root pair during tranquil months), while $\\hat{\\theta}_2$ and $\\hat{\\theta}_3$ remain stable. Because the formal CUSUM test does not reject at 0.05 and preserving sample size stabilizes ML estimation of MA lags, we retain the 1985:01 to 2015:12 window for forecasting in Question 7 while carrying this **post-2000 slowdown in mean growth** directly into our unit root analysis in Question 9.\n",
+min(cs_13), max(cs_13), cs_13[pk_idx], pk_year, pk_month,
+coef(m_sub1)["intercept"], coef(m_sub2)["intercept"],
+sqrt(m_sub1$sigma2), sqrt(m_sub2$sigma2),
+coef(m_sub1)["ar1"], coef(m_sub2)["ar1"],
+coef(m_sub1)["ma1"], coef(m_sub2)["ma1"]))
+```
+
+# Out-of-Sample Forecasting
+
+## Question 7: Multi-Step Forecasts, Uncertainty Evolution, and RMSE Accuracy
+
+```{r q7-forecasts, fig.width=9.0, fig.height=4.3, out.width="88%", fig.cap="36-Month Out-of-Sample Point Forecasts and 95% Forecast Intervals for ARMA(1,3)"}
+g_train1 <- window(g, start = c(1985, 1), end = c(2015, 12))
+g_test1  <- window(g, start = c(2016, 1), end = c(2018, 12))
+
+g_train2 <- window(g, start = c(1985, 1), end = c(2018, 12))
+g_test2  <- window(g, start = c(2019, 1), end = c(2021, 12))
+
+orders_q7 <- list(
+  "ARMA(1,2) [BIC]"        = c(1, 0, 2),
+  "ARMA(1,3) [BIC + 1 MA]" = c(1, 0, 3),
+  "AR(4) [PACF]"           = c(4, 0, 0),
+  "ARMA(3,3) [AIC]"        = c(3, 0, 3)
+)
+
+fc1_list <- lapply(orders_q7, function(ord) {
+  predict(arima(g_train1, order = ord, include.mean = TRUE, method = "CSS-ML"), n.ahead = 36, se.fit = TRUE)
+})
+fc2_list <- lapply(orders_q7, function(ord) {
+  predict(arima(g_train2, order = ord, include.mean = TRUE, method = "CSS-ML"), n.ahead = 36, se.fit = TRUE)
+})
+
+rmse_fn <- function(pred, actual) sqrt(mean((as.numeric(pred) - as.numeric(actual))^2))
+
+rmse_table <- data.frame(
+  Model     = names(orders_q7),
+  RMSE_1618 = sapply(fc1_list, function(f) rmse_fn(f$pred, g_test1)),
+  RMSE_1921 = sapply(fc2_list, function(f) rmse_fn(f$pred, g_test2)),
+  SE_h1     = sapply(fc1_list, function(f) f$se[1]),
+  SE_h36    = sapply(fc1_list, function(f) f$se[36]),
+  row.names = NULL
+)
+knitr::kable(rmse_table, digits = 4,
+             col.names = c("Candidate Model", "RMSE (2016:01-2018:12)", "RMSE (2019:01-2021:12)", "Forecast SE (h=1)", "Forecast SE (h=36)"),
+             caption = "Out-of-Sample 36-Month Forecast Accuracy and Horizon Uncertainty")
+
+# Plot preferred ARMA(1,3) point forecasts and 95% intervals against actual realizations
+par(mfrow = c(1, 2), mar = c(3.8, 3.8, 2.6, 0.8))
+f1_pref <- fc1_list[["ARMA(1,3) [BIC + 1 MA]"]]
+u1 <- f1_pref$pred + 1.96 * f1_pref$se
+l1 <- f1_pref$pred - 1.96 * f1_pref$se
+plot(window(g, start = c(2013, 1), end = c(2018, 12)), col = "grey45", lwd = 1.4, bty = "l",
+     ylim = range(l1, u1, g_test1), ylab = "Annualized %", xlab = "Time",
+     main = "Holdout 1: 2016:01 to 2018:12")
+polygon(c(time(u1), rev(time(l1))), c(as.numeric(u1), rev(as.numeric(l1))),
+        col = adjustcolor("#0072B2", alpha.f = 0.18), border = NA)
+lines(g_test1, col = "grey30", lwd = 1.4)
+lines(f1_pref$pred, col = "#00205B", lwd = 2.2)
+
+f2_pref <- fc2_list[["ARMA(1,3) [BIC + 1 MA]"]]
+u2 <- f2_pref$pred + 1.96 * f2_pref$se
+l2 <- f2_pref$pred - 1.96 * f2_pref$se
+plot(window(g, start = c(2016, 1), end = c(2021, 12)), col = "grey45", lwd = 1.4, bty = "l",
+     ylim = range(l2, u2, g_test2), ylab = "Annualized %", xlab = "Time",
+     main = "Holdout 2: 2019:01 to 2021:12 (COVID-19)")
+polygon(c(time(u2), rev(time(l2))), c(as.numeric(u2), rev(as.numeric(l2))),
+        col = adjustcolor("#BE123C", alpha.f = 0.18), border = NA)
+lines(g_test2, col = "grey30", lwd = 1.4)
+lines(f2_pref$pred, col = "#BE123C", lwd = 2.2)
+par(mfrow = c(1, 1))
+```
+
+```{r q7-text, echo=FALSE, results='asis', eval=show_interpretation}
+cat(sprintf(
+"Evaluating the 36-month multi-step forecasts in Table 7 and Figure 6 links Wold's moving-average representation directly to predictive performance:
+
+- **Horizon evolution and link to the IRF:** For a stationary ARMA process $g_t = \\mu + \\sum_{j=0}^{\\infty} \\psi_j \\varepsilon_{t-j}$, the $h$-step-ahead point forecast is $\\hat{g}_{T+h|T} = \\hat{\\mu} + \\sum_{j=h}^{\\infty} \\hat{\\psi}_j \\hat{\\varepsilon}_{T+h-j}$ and its forecast error variance is $\\sigma_h^2 = \\sigma^2 \\sum_{j=0}^{h-1} \\psi_j^2$. Because the IRF weights $\\hat{\\psi}_h$ in Figure 3 decay rapidly toward zero within 10 to 12 months, point forecasts revert quickly to the unconditional mean $\\hat{\\mu}$, while the forecast standard error widens monotonically from $%.3f$ at $h = 1$ to $%.3f$ at $h = 36$ as $\\sigma_h^2$ approaches the unconditional variance of $g_t$.
+- **Tranquil holdout (2016:01 to 2018:12):** Our adjusted preferred **ARMA(1,3)** achieves the lowest RMSE ($%.4f$), outperforming **AR(4)** ($%.4f$), AIC-favored **ARMA(3,3)** ($%.4f$), and raw BIC **ARMA(1,2)** ($%.4f$). Removing the lag-4 residual correlation of ARMA(1,2) improves short-horizon accuracy, whereas the extra cyclical parameters of ARMA(3,3) add forecast variance without out-of-sample gain.
+- **Pandemic stress test (2019:01 to 2021:12):** Forecast errors jump sixfold to roughly $%.2f$ across all four specifications (**AR(4)** $%.4f$, **ARMA(1,3)** $%.4f$, **ARMA(1,2)** $%.4f$, **ARMA(3,3)** $%.4f$). Because forecasts initiated in 2019:01 have already converged to $\\hat{\\mu}$ long before March 2020 ($h = 15$), univariate linear history cannot anticipate an exogenous lockdown shock.\n",
+rmse_table$SE_h1[2], rmse_table$SE_h36[2],
+rmse_table$RMSE_1618[2], rmse_table$RMSE_1618[3], rmse_table$RMSE_1618[4], rmse_table$RMSE_1618[1],
+mean(rmse_table$RMSE_1921),
+rmse_table$RMSE_1921[3], rmse_table$RMSE_1921[2], rmse_table$RMSE_1921[1], rmse_table$RMSE_1921[4]))
+```
+
+# Unit Root Testing on the Full Sample (1960:07 to 2025:12)
+
+## Question 8: Stationarity of Growth Rate $g_t$
+
+```{r q8-adf-growth, fig.width=9.0, fig.height=4.0, out.width="88%", fig.cap="Residual ACF and PACF of the Full-Sample AIC-Selected ADF Regression for Growth"}
+# Conditional Gaussian AR grid on a fixed window to inspect full-sample AR order
+aic_g_css <- aic_table_css(g, P = 12, Q = 0)
+p_css_g   <- opt_from_ic(aic_g_css)$p
+
+# Sub-sample AR(4) implies k = p - 1 = 3 lagged differences; fix k = 3 explicitly to test adequacy
+adf_g_k3   <- ur.df(g, type = "drift", lags = 3,  selectlags = "Fixed")
+adf_g_full <- ur.df(g, type = "drift", lags = 12, selectlags = "AIC")
+
+summary(adf_g_k3)
+summary(adf_g_full)
+
+k_g_full <- length(grep("^z\\.diff\\.lag", rownames(adf_g_full@testreg$coefficients)))
+
+# Use Breusch-Godfrey LM test because lagged dependent regressors invalidate standard Ljung-Box p-values
+bg_k3_4    <- bgtest(adf_g_k3@testreg,   order = 4)
+bg_k3_12   <- bgtest(adf_g_k3@testreg,   order = 12)
+bg_full_4  <- bgtest(adf_g_full@testreg, order = 4)
+bg_full_12 <- bgtest(adf_g_full@testreg, order = 12)
+
+plot_acf_pacf(residuals(adf_g_full@testreg), max_lag = 24)
+
+q8_diag_tab <- data.frame(
+  Specification = c("Sub-Sample Implied Lag (Fixed k = 3)",
+                    sprintf("Full-Sample AIC Selection (k = %d)", k_g_full)),
+  tau_mu   = c(adf_g_k3@teststat[1, "tau2"], adf_g_full@teststat[1, "tau2"]),
+  phi_1    = c(adf_g_k3@teststat[1, "phi1"], adf_g_full@teststat[1, "phi1"]),
+  BG_p_4   = c(bg_k3_4$p.value,  bg_full_4$p.value),
+  BG_p_12  = c(bg_k3_12$p.value, bg_full_12$p.value)
+)
+knitr::kable(q8_diag_tab, digits = 4,
+             col.names = c("ADF Specification", "tau_mu", "phi_1", "BG LM p (lag 4)", "BG LM p (lag 12)"),
+             caption = "ADF Unit Root Tests and Breusch-Godfrey Residual Serial Correlation Diagnostics for g_t")
+```
+
+```{r q8-text, echo=FALSE, results='asis', eval=show_interpretation}
+cf_g_full <- adf_g_full@testreg$coefficients
+mu_g_imp  <- -cf_g_full["(Intercept)", "Estimate"] / cf_g_full["z.lag.1", "Estimate"]
+
+cat(sprintf(
+"Testing $\\Delta g_t = \\alpha_0 + \\gamma g_{t-1} + \\sum_{i=1}^{k} \\delta_i \\Delta g_{t-i} + \\varepsilon_t$ over 1960:08 to 2025:12 ($T_g = %d$) establishes stationarity and pins down the dynamic lag link:
+
+- **Choice of deterministic terms:** We include an **intercept (drift)** and omit a linear time trend. Under the stationary alternative $H_1: \\gamma < 0$, a non-zero intercept $\\alpha_0 = -\\gamma \\mu_g$ accommodates positive average industrial expansion ($\\mu_g > 0$), whereas a linear trend in $g_t$ would imply unboundedly accelerating growth rates.
+- **Link between ARMA orders and ADF lags:** Any pure $\\text{AR}(p)$ process rewrites algebraically as an ADF regression with $k = p - 1$ lagged differences. An invertible mixed specification such as our preferred **ARMA(1,3)** corresponds to an infinite $\\text{AR}(\\infty)$ representation, requiring a finite $\\text{AR}(p)$ truncation in the ADF regression large enough to render the errors serially uncorrelated.
+- **Inadequacy of the 1985 to 2015 lag length on the full sample:** Imposing the sub-sample $\\text{AR}(4)$ lag order ($k = 3$) leaves significant 12-month serial correlation in the ADF residuals (Breusch-Godfrey LM $p = %.4f$ at order 12, Table 8). On the full 1960 to 2025 sample spanning the volatile 1970s and 2020 lockdown, conditional Gaussian AIC selects $p = %d$, matching `ur.df` AIC selection of **$k = %d$ lagged differences**, where Breusch-Godfrey tests show no evidence of remaining autocorrelation ($p = %.4f$ at order 4; $p = %.4f$ at order 12) and Figure 7 shows clean correlograms.
+- **Conclusion and meaning of deterministic terms:** In the adequate $k = %d$ model, $\\tau_\\mu = %.3f$ lies far below the 0.01 Dickey-Fuller critical value ($-3.43$), decisively rejecting $H_0: \\gamma = 0$. The intercept is positive and statistically significant ($\\hat{\\alpha}_0 = %.3f, t = %.2f$, stationary standard normal valid once $H_0$ is rejected), implying a positive unconditional annualized growth rate $\\hat{\\mu}_g = -\\hat{\\alpha}_0 / \\hat{\\gamma} = %.2f$ percentage points. Hence **$g_t \\sim I(0)$ around a positive mean**, formally ruling out $I(2)$ for $IP_t$.\n",
+length(g),
+bg_k3_12$p.value, p_css_g, k_g_full, bg_full_4$p.value, bg_full_12$p.value,
+k_g_full, adf_g_full@teststat[1, "tau2"],
+cf_g_full["(Intercept)", "Estimate"], cf_g_full["(Intercept)", "t value"], mu_g_imp))
+```
+
+## Question 9: Sequential Unit Root Procedure on Log Levels $IP_t$
+
+```{r q9-adf-level-seq}
+# Step 1 & Step 2 (Enders Ch.2 slides 89-90): model with intercept and linear trend
+adf_ip_trend <- ur.df(IP, type = "trend", lags = 12, selectlags = "AIC")
+summary(adf_ip_trend)
+
+# Step 3: model with drift (intercept) only
+adf_ip_drift <- ur.df(IP, type = "drift", lags = 12, selectlags = "AIC")
+summary(adf_ip_drift)
+
+k_ip_full <- length(grep("^z\\.diff\\.lag", rownames(adf_ip_drift@testreg$coefficients)))
+
+# Box 'Impose gamma = 0' on Slide 90: estimate model in Delta IP_t = g_t with drift by OLS
+g_embed    <- embed(g, k_ip_full + 1L)
+ols_gamma0 <- lm(g_embed[, 1] ~ g_embed[, -1])
+drift_t_g0 <- coef(summary(ols_gamma0))[1, ]
+
+# Diagnostic regression allowing a post-2000 shift in drift to explain the N(0,1) pitfall
+d_post2000 <- as.numeric(time(IP)[-1] >= 2000.5)
+idx_align  <- (k_ip_full + 1L):length(g)
+y_lag_al   <- IP[-length(IP)][idx_align]
+ols_break  <- lm(g_embed[, 1] ~ y_lag_al + d_post2000[idx_align] + g_embed[, -1])
+break_row  <- coef(summary(ols_break))["y_lag_al", ]
+
+q9_seq_tab <- data.frame(
+  Step = c(
+    "Step 1: Trend H0: gamma = 0 (tau_tau)",
+    "Step 2: Joint H0: gamma = phi = 0 (phi_3)",
+    "Step 3a: Drift H0: gamma = 0 vs DF (tau_mu)",
+    "Step 3b: Joint H0: gamma = alpha_0 = 0 (phi_1)",
+    "Step 3c: Impose gamma = 0, t-test alpha_0 = 0",
+    "Step 3d: Drift H0: gamma = 0 vs N(0,1)"
+  ),
+  Stat = c(
+    adf_ip_trend@teststat[1, "tau3"],
+    adf_ip_trend@teststat[1, "phi3"],
+    adf_ip_drift@teststat[1, "tau2"],
+    adf_ip_drift@teststat[1, "phi1"],
+    drift_t_g0["t value"],
+    adf_ip_drift@teststat[1, "tau2"]
+  ),
+  CV_5pct = c(
+    adf_ip_trend@cval["tau3", "5pct"],
+    adf_ip_trend@cval["phi3", "5pct"],
+    adf_ip_drift@cval["tau2", "5pct"],
+    adf_ip_drift@cval["phi1", "5pct"],
+    qt(0.975, df = df.residual(ols_gamma0)),
+    qnorm(0.05)
+  ),
+  Outcome = c(
+    "Do not reject (go to Step 2)",
+    "Do not reject (drop trend -> Step 3)",
+    "Do not reject under DF",
+    "Reject joint null (impose gamma = 0)",
+    "Reject H0: positive drift confirmed",
+    "Mechanical reject (implausible)"
+  )
+)
+knitr::kable(q9_seq_tab, digits = 4,
+             col.names = c("Sequential Step", "Statistic", "5% CV", "Decision"),
+             caption = "Multivariate Dynamic Sequential Unit Root Testing Procedure on IP_t")
+```
+
+```{r q9-text, echo=FALSE, results='asis', eval=show_interpretation}
+cat(sprintf(
+"Applying the multivariate dynamic testing procedure (Enders, 2010, Ch. 2 slides 89 to 90) requires addressing testing order, lag mapping, sequential conditioning, and economic plausibility in turn:
+
+- **Order of testing ($I(2)$ vs $I(1)$ before $I(1)$ vs $I(0)$):** The Dickey-Fuller distribution on levels $IP_t$ is derived assuming $IP_t$ is at most $I(1)$. Rejecting a unit root in $g_t = \\Delta IP_t$ in Question 8 was therefore a mandatory prerequisite to rule out $I(2)$ before testing $IP_t$.
+- **Algebraic link between $g_t$ and $IP_t$ ADF lags:** If $g_t = \\Delta IP_t$ is well approximated on the full sample by an $\\text{AR}(p)$ process ($p = %d$, giving $k_g = p - 1 = %d$ lagged differences in Question 8), then the level $IP_t$ follows an $\\text{ARIMA}(p, 1, 0) = \\text{AR}(p + 1)$ in levels, which rewrites as an ADF regression on $IP_t$ with **$(p + 1) - 1 = p = %d$ lagged differences** (matching `k = %d` selected by AIC in both `adf_ip_trend` and `adf_ip_drift`).
+- **Step-by-step sequential procedure (Table 9):**
+  1. *Step 1 (Intercept + Trend):* $\\tau_\\tau = %.4f > %.2f$, so $H_0: \\gamma = 0$ is not rejected.
+  2. *Step 2 (Joint restriction $H_0: \\gamma = \\phi = 0$):* $\\phi_3 = %.4f < %.2f$, so the joint null is not rejected and we drop the linear trend to move to Step 3.
+  3. *Step 3 (Intercept only):* Against the Dickey-Fuller $\\tau_\\mu$ table, $\\tau_\\mu = %.4f > %.2f$ does not reject a unit root. Checking the joint statistic $\\phi_1 = %.4f > %.2f$ rejects $H_0: \\gamma = \\alpha_0 = 0$. Because $\\phi_1$ is a **joint** test, rejecting it sends us to the **Impose $\\gamma = 0$** step: estimating $\\Delta IP_t = \\alpha_0 + \\sum_{i=1}^{%d} \\delta_i \\Delta IP_{t-i} + \\varepsilon_t$ by OLS yields $\\hat{\\alpha}_0 = %.4f$ ($t = %.4f, p = %.4f$), confirming a positive drift under the unit root. Following the flowchart into the standard normal box ($H_0: \\gamma = 0$ vs one-sided $0.05$ cutoff $-1.645$), $\\tau_\\mu = %.4f < -1.645$ produces a mechanical rejection!
+- **Why the mechanical $N(0,1)$ rejection is implausible and what explains it:** Concluding from Step 3d that $IP_t$ is *stationary around a constant mean* contradicts Figure 1, where $IP_t$ rises from $%.1f$ to $%.1f$ without ever reverting to a fixed level. Two econometric mechanisms explain this false rejection:
+  1. *Finite-sample distribution:* The $N(0,1)$ limit under a non-zero drift is strictly asymptotic; in finite samples with small drift-to-volatility ratios, the Dickey-Fuller $\\tau_\\mu$ distribution ($-2.86$, which does not reject) provides a much more accurate size approximation.
+  2. *Non-constant drift (structural slowdown after 2000):* As documented in Question 1 and the CUSUM hump in Question 6, mean U.S. industrial growth fell from $%.2f$ points pre-2000 to $%.2f$ points post-2000. Just as in the lecture examples on Austrian GDP and Belgian CPI, an unmodeled downward break in the drift biases the level coefficient downward and causes spurious unit-root rejections: allowing a post-2000 step dummy in the drift regression moves the $t$-ratio on $IP_{t-1}$ from $%.4f$ to **$%.4f$** ($> -1.645$), immediately restoring the unit root.
+- **Economically sensible deterministic terms and final process description:**
+  1. *In the test regression:* Because industrial output expands over time, the only economically sensible stationary alternative $H_1$ for $IP_t$ is **trend-stationarity (intercept + linear trend)**, under which the unit root is clearly not rejected ($\\tau_\\tau = %.4f > %.2f$).
+  2. *In the final model for $IP_t$:* $IP_t$ is integrated of order one with positive drift, **$IP_t \\sim I(1)$ with drift**. Accumulating $\\Delta IP_t = g_t$ implies $IP_t = IP_0 + \\mu_g t + \\sum_{s=1}^{t} u_s$, so the level combines a **linear deterministic trend** (from the drift $\\mu_g > 0$) with a **stochastic random-walk trend** (permanent accumulation of shocks), described parsimoniously over stable regimes as an **ARIMA(1, 1, 3) with drift**.\n",
+p_css_g, k_g_full, k_ip_full, k_ip_full,
+adf_ip_trend@teststat[1, "tau3"], adf_ip_trend@cval["tau3", "5pct"],
+adf_ip_trend@teststat[1, "phi3"], adf_ip_trend@cval["phi3", "5pct"],
+adf_ip_drift@teststat[1, "tau2"], adf_ip_drift@cval["tau2", "5pct"],
+adf_ip_drift@teststat[1, "phi1"], adf_ip_drift@cval["phi1", "5pct"],
+k_ip_full, drift_t_g0["Estimate"], drift_t_g0["t value"], drift_t_g0["Pr(>|t|)"],
+adf_ip_drift@teststat[1, "tau2"],
+IP[1], IP[length(IP)], mean(g_pre2000), mean(g_post2000),
+adf_ip_drift@teststat[1, "tau2"], break_row["t value"],
+adf_ip_trend@teststat[1, "tau3"], adf_ip_trend@cval["tau3", "5pct"]))
+```
+
+### Pre-COVID Robustness Check (1960:07 to 2019:12)
+
+```{r q9-robustness-precovid}
+IP_pre <- window(IP, end = c(2019, 12))
+g_pre  <- window(g,  end = c(2019, 12))
+
+adf_g_pre     <- ur.df(g_pre,  type = "drift", lags = 12, selectlags = "AIC")
+adf_ip_tr_pre <- ur.df(IP_pre, type = "trend", lags = 12, selectlags = "AIC")
+adf_ip_dr_pre <- ur.df(IP_pre, type = "drift", lags = 12, selectlags = "AIC")
+
+k_g_pre  <- length(grep("^z\\.diff\\.lag", rownames(adf_g_pre@testreg$coefficients)))
+k_ip_pre <- length(grep("^z\\.diff\\.lag", rownames(adf_ip_tr_pre@testreg$coefficients)))
+
+g_pre_emb    <- embed(g_pre, k_ip_pre + 1L)
+ols_g0_pre   <- lm(g_pre_emb[, 1] ~ g_pre_emb[, -1])
+drift_pre_t  <- coef(summary(ols_g0_pre))[1, ]
+
+rob_tab <- data.frame(
+  Test = c("Growth g_t (ADF with drift)",
+           "Level IP_t Step 1 (Trend + Drift)",
+           "Level IP_t Step 3 (Drift only)"),
+  Lags_k = c(k_g_pre, k_ip_pre, k_ip_pre),
+  tau_Stat = c(adf_g_pre@teststat[1, "tau2"],
+               adf_ip_tr_pre@teststat[1, "tau3"],
+               adf_ip_dr_pre@teststat[1, "tau2"]),
+  DF_CV_5pct = c(adf_g_pre@cval["tau2", "5pct"],
+                 adf_ip_tr_pre@cval["tau3", "5pct"],
+                 adf_ip_dr_pre@cval["tau2", "5pct"]),
+  Joint_phi = c(adf_g_pre@teststat[1, "phi1"],
+                adf_ip_tr_pre@teststat[1, "phi3"],
+                adf_ip_dr_pre@teststat[1, "phi1"]),
+  Resid_SE = c(adf_g_pre@testreg$sigma,
+               adf_ip_tr_pre@testreg$sigma,
+               adf_ip_dr_pre@testreg$sigma)
+)
+knitr::kable(rob_tab, digits = 4, caption = "Pre-COVID Unit Root Robustness Summary (1960:07 to 2019:12)")
+```
+
+```{r q9-rob-text, echo=FALSE, results='asis', eval=show_interpretation}
+cat(sprintf(
+"Ending the sample in 2019:12 prior to the COVID-19 shock leaves every substantive conclusion intact while illustrating the impact of the 2020 outlier on lag selection and error variance (Table 10):
+
+- **Growth rate ($g_t$):** AIC selects $k = %d$ lagged differences (down from $%d$ on the full sample), and $\\tau_\\mu = %.4f < -3.43$ decisively rejects the unit root around a positive mean.
+- **Log level ($IP_t$):** AIC selects $k = %d = k_g + 1$ lagged differences, residual standard error drops from $%.2f$ to $%.2f$, and Step 1 fails to reject a unit root against trend-stationarity ($\\tau_\\tau = %.4f > %.2f$, $\\phi_3 = %.4f < %.2f$). In Step 3, $\\tau_\\mu = %.4f > %.2f$ fails to reject under Dickey-Fuller while $\\phi_1 = %.4f > %.2f$ and the $\\gamma = 0$-imposed OLS $t$-test ($t = %.2f, p = %.4f$) confirm a positive drift. Both **$g_t \\sim I(0)$** and **$IP_t \\sim I(1)$ with drift** hold robustly with and without the pandemic period.\n",
+k_g_pre, k_g_full, adf_g_pre@teststat[1, "tau2"],
+k_ip_pre, adf_ip_trend@testreg$sigma, adf_ip_tr_pre@testreg$sigma,
+adf_ip_tr_pre@teststat[1, "tau3"], adf_ip_tr_pre@cval["tau3", "5pct"],
+adf_ip_tr_pre@teststat[1, "phi3"], adf_ip_tr_pre@cval["phi3", "5pct"],
+adf_ip_dr_pre@teststat[1, "tau2"], adf_ip_dr_pre@cval["tau2", "5pct"],
+adf_ip_dr_pre@teststat[1, "phi1"], adf_ip_dr_pre@cval["phi1", "5pct"],
+drift_pre_t["t value"], drift_pre_t["Pr(>|t|)"]))
+```
