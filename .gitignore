@@ -1,0 +1,32 @@
+# R session and workspace artifacts
+.RData
+.Rhistory
+.Rproj.user/
+Rplots.pdf
+
+# RMarkdown intermediate build files
+*_files/
+*_cache/
+*.html
+*.tex
+*.aux
+*.log
+*.toc
+*.out
+*.lof
+*.lot
+*.nav
+*.snm
+*.vrb
+
+# Secrets and local configuration
+.env
+.env.local
+*.pem
+*.key
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
