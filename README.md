@@ -4,6 +4,7 @@
 [![Methodology](https://img.shields.io/badge/Econometrics-ARMA%20%7C%20ADL%20%7C%20SVAR--IV%20%7C%20LP-1f4e79)](reports/part3_svar_local_projections.pdf)
 [![Sample](https://img.shields.io/badge/Sample-1960%3A07%20to%202025%3A12%20(T%3D786)-16a085)](Data.csv)
 [![Deliverables](https://img.shields.io/badge/Deliverables-3%20Vector%20PDFs-c0392b)](reports/part1_arma_unit_roots.pdf)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ## Executive Summary
 
@@ -27,6 +28,7 @@ Macroeconomic_Uncertainty_Shocks_Econometrics/
 │   ├── part2_adl_cointegration.pdf    # Compiled vector PDF report for Part 2
 │   └── part3_svar_local_projections.pdf # Compiled vector PDF report for Part 3
 ├── .gitignore
+├── LICENSE
 └── README.md
 ```
 
@@ -82,6 +84,12 @@ rmarkdown::render("part3_svar_local_projections.Rmd")
 ```
 
 Set `show_interpretation <- FALSE` in the setup chunk of any `.Rmd` file to output the compact code-and-tables version without narrative interpretation blocks.
+
+---
+
+## License
+
+This project is released under the [MIT License](LICENSE).
 
 ---
 
